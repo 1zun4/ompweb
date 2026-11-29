@@ -21,7 +21,7 @@ import type {
   UserMessage,
 } from "@/lib/types";
 import { normalizeToolCalls } from "@/lib/normalize";
-import { hasVisibleAssistantContent } from "@/lib/assistant-response";
+import { hasHoldableAssistantContent, hasVisibleAssistantContent } from "@/lib/assistant-response";
 import type { ThinkingModelMeta } from "@/lib/thinking-levels";
 import { HostOfflineError, TransportLostError, getOutboxScope, rememberOutboxScope, sendAgentCommand, setSessionAdvisorSpawn } from "@/lib/agent-client";
 import type { HostStatus } from "@/lib/hosts/host";
@@ -235,7 +235,10 @@ export interface UseAgentSessionOptions {
   /** Frozen ensure_session configuration retained by the existing navigation view. */
   newSessionInitialization?: string;
   onNewSessionInitialization?: (body: string) => void;
-  advisorEnabled?: boolean;
+  /** Global omp default (`advisor.enabled` in settings): brand-new chats start
+   *  with this until the user toggles the per-chat Advisor switch. Existing
+   *  sessions keep their own stored choice. */
+  advisorDefault?: boolean;
   onAgentEnd?: () => void;
   onSessionCreated?: (session: SessionInfo) => void;
   onSessionForked?: (newSessionId: string) => void;
@@ -322,7 +325,7 @@ function reconcileConfirmedLocalOutbox(sessionId: string, localEntries: LocalOut
 
 export function useAgentSession(opts: UseAgentSessionOptions) {
   const {
-    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
+    session, newSessionCwd, newSessionHostId, newSessionCreationId, newSessionPoolId, newSessionProjectId, newSessionInitialization, onNewSessionInitialization, advisorDefault, onAgentEnd, onSessionCreated, onSessionForked, onSessionMoved,
     modelsRefreshKey, onBranchDataChange, onSystemPromptChange, onSystemPromptLoaderChange, onSessionStatsPanelOpen,
     onOpenFile, onOpenUrl,
   } = opts;
@@ -590,9 +593,14 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [activeGoal, setActiveGoal] = useState<ActiveGoal | null>(null);
   const [activePlan, setActivePlan] = useState<ActivePlan | null>(null);
   const [advisorActiveAt, setAdvisorActiveAt] = useState(0);
-  // Advisor is a per-chat toggle (composer Sparkles + /advisor command), not a
-  // global setting: each session remembers its own choice in localStorage.
-  const [advisorEnabled, setAdvisorEnabled] = useState(false);
+  // Advisor is a per-chat toggle (composer Sparkles + /advisor command): each
+  // session remembers its own choice in localStorage. Brand-new chats start
+  // from the global `advisor.enabled` default until the user toggles it.
+  const [advisorEnabled, setAdvisorEnabled] = useState(advisorDefault ?? false);
+  // A toggle flipped on a brand-new chat (no id yet, so nothing persisted)
+  // must survive the global default arriving late; the load effect below
+  // only applies the default while this is false.
+  const advisorTouchedForNewRef = useRef(false);
   const activeSubagentCount = subagents.filter((subagent) => subagent.source !== "history" && subagent.status === "started").length;
 
   const eventSourceRef = useRef<EventStream | null>(null);
@@ -942,14 +950,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     return null;
   }, [todoPhases]);
   // Load the per-session advisor choice on session switch; brand-new chats
-  // start disabled until the user toggles the composer icon.
+  // start from the global default until the user toggles the composer icon.
   useEffect(() => {
     const sid = session?.id;
     if (!sid) {
-      setAdvisorEnabled(false);
+      setAdvisorEnabled((prev) => (advisorTouchedForNewRef.current ? prev : (advisorDefault ?? false)));
       setSessionToolPresetState(null);
       return;
     }
+    advisorTouchedForNewRef.current = false;
     let stored = false;
     try {
       stored = localStorage.getItem(`omp-advisor-enabled:${sid}`) === "true";
@@ -962,12 +971,15 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     setSessionAdvisorSpawn(sid, stored);
     // The preset this session was spawned with, if this browser recorded it.
     setSessionToolPresetState(getSessionToolPreset(sid));
-  }, [session?.id]);
+  }, [session?.id, advisorDefault]);
 
   const handleAdvisorChange = useCallback((enabled: boolean) => {
     setAdvisorEnabled(enabled);
     const sid = sessionIdRef.current;
-    if (!sid) return;
+    if (!sid) {
+      advisorTouchedForNewRef.current = true;
+      return;
+    }
     setSessionAdvisorSpawn(sid, enabled);
     try {
       localStorage.setItem(`omp-advisor-enabled:${sid}`, String(enabled));
@@ -2931,9 +2943,11 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         // copy (history callback). Tool-call turns still clear at once: their
         // rows and status line come from the live tool state instead. A
         // past-branch view never receives the saved copy, so it never holds.
+        // Thinking-only replies hold too: their thinking row was on screen
+        // while streaming, so dropping it flickers just like a text reply.
         const finishedReply = completed?.role === "assistant"
           && !catchUp.view().leafId
-          && hasVisibleAssistantContent(completed)
+          && hasHoldableAssistantContent(completed)
           && !(Array.isArray(completed.content) && completed.content.some((block) => block?.type === "toolCall"));
         dispatch(finishedReply ? { type: "hold", message: normalizeToolCalls(completed) } : { type: "idle", streaming: false });
         setAgentPhase({ kind: "waiting_model" });
