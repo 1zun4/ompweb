@@ -1241,7 +1241,6 @@
   "sessionSidebar.archiveFailed": "セッションをアーカイブできませんでした",
   "sessionSidebar.moved": "セッションを {name} に移動しました",
   "sessionSidebar.moveFailed": "セッションを移動できませんでした",
-  "sessionSidebar.moveStaleCopy": "元のホストのコピーはアーカイブされませんでした: {error}",
   "sessionSidebar.expandForks": "フォークを展開",
   "sessionSidebar.explorer": "エクスプローラー",
   "sessionSidebar.force": "強制",

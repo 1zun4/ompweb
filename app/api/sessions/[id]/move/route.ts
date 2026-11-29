@@ -6,7 +6,8 @@ import type { Host } from "@/lib/hosts/host";
 import { HostOpError } from "@/lib/hosts/link-protocol";
 import { customLocalLabel, LOCAL_HOST_ID } from "@/lib/hosts/registry";
 import { invalidateHostSessionList } from "@/lib/hosts/session-index";
-import { clearExitedRpcSession, getRpcSession, getRunningRpcSessionIds } from "@/lib/rpc-manager";
+import type { OpResult } from "@/lib/hosts/session-ops";
+import { clearExitedRpcSession, getLiveRpcSessionIds, getRpcSession, getRunningRpcSessionIds } from "@/lib/rpc-manager";
 
 /** Session ids with a move in progress in this server process. */
 const sessionsMoving = new Set<string>();
@@ -17,6 +18,12 @@ const CMD_META_RE = /[&|<>^%!"\r\n\0]/;
 /** The name the moved session reads: "This machine" says nothing to the model. */
 function sessionHostName(host: Host): string {
   return host.id === LOCAL_HOST_ID ? customLocalLabel() || hostname() : host.label;
+}
+
+function opFailure(error: unknown): Extract<OpResult<never>, { ok: false }> {
+  return error instanceof HostOpError
+    ? { ok: false, status: error.status, code: error.code, error: error.message }
+    : { ok: false, status: 500, code: "session_move_failed", error: error instanceof Error ? error.message : String(error) };
 }
 
 /** Copies a packed archive from `source` to `target` over the two links, one chunk per round trip. */
@@ -116,18 +123,24 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
     }
 
     // The session now lives on the target; a copy left behind would be listed twice.
-    let staleCopy: string | undefined;
     if (!sameHost) {
-      const retired = await source.sessionOps.finishSessionMove(id, transfer, destinationLabel)
-        .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
-      if (!retired.ok) {
-        staleCopy = retired.error;
-        console.warn(`[omp-web] session ${id} moved to ${target.label}, but its copy on ${source.label} was not retired: ${retired.error}`);
-      }
+      const retired = await source.sessionOps.finishSessionMove(id, transfer, destinationLabel).catch(opFailure);
       invalidateHostSessionList(source.id);
+      if (!retired.ok && retired.code !== "session_not_found") {
+        const removed = await target.sessionOps.deleteSession(sessionId, getLiveRpcSessionIds()).catch(opFailure);
+        invalidateHostSessionList(target.id);
+        if (!removed.ok) {
+          console.warn(`[omp-web] session ${id} is on ${source.label} and ${target.label}: retiring failed (${retired.error}), removing the new copy failed (${removed.error})`);
+          return Response.json({
+            error: `The session is now on both ${source.label} and ${target.label}: ${source.label} kept its copy (${retired.error}) and removing the new copy on ${target.label} failed (${removed.error})`,
+            code: "move_incomplete",
+          }, { status: 500 });
+        }
+        return opErrorResponse(retired);
+      }
     }
     clearExitedRpcSession(id);
-    return Response.json({ ok: true, sessionId, hostId: target.id, cwd: destination, projectRoot, ...(staleCopy ? { staleCopy } : {}) });
+    return Response.json({ ok: true, sessionId, hostId: target.id, cwd: destination, projectRoot });
   } catch (error) {
     if (error instanceof RequestBodyTooLargeError) {
       return Response.json({ error: "Request body is too large", code: "request_too_large" }, { status: 413 });

@@ -1492,12 +1492,12 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ hostId: hostOf(project), cwd: project.path }),
       });
-      const data = await res.json().catch(() => ({})) as { sessionId?: string; hostId?: string; cwd?: string; projectRoot?: string; staleCopy?: string; error?: string; code?: string };
+      const data = await res.json().catch(() => ({})) as { sessionId?: string; hostId?: string; cwd?: string; projectRoot?: string; error?: string; code?: string };
       if (!res.ok || !data.sessionId) {
         toast.error(t("sessionSidebar.moveFailed"), formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
         return;
       }
-      toast.success(t("sessionSidebar.moved", { name }), data.staleCopy ? t("sessionSidebar.moveStaleCopy", { error: data.staleCopy }) : undefined);
+      toast.success(t("sessionSidebar.moved", { name }));
       const moved = allSessionsRef.current.find((session) => session.id === dragged.id);
       if (moved && selectedSessionIdRef.current === dragged.id) {
         handleSelectSessionFromList({ ...moved, id: data.sessionId, hostId: data.hostId, cwd: data.cwd ?? project.path, projectRoot: data.projectRoot, poolId: undefined, projectId: undefined, projectKey: undefined, worktreeBranch: undefined });
