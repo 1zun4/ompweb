@@ -115,10 +115,12 @@ app/
   client.tsx          browser entry: renders `LoginForm` on `/login`, else `AppShell` (a path check, no router)
   boot.ts             runs first in client.tsx: installs the sidebar history bridge before AppShell registers popstate listeners
 app/api/
-  sessions/route.ts               GET  list all sessions
+  sessions/route.ts               GET  list all sessions (+ pinnedSessionIds)
   sessions/search/route.ts        GET ?q= — NDJSON { scores } batches (titles + transcripts); closing the request stops the scan
   sessions/[id]/route.ts          GET/PATCH/DELETE session; GET ?meta=1 answers the navigation shape (tree + leaf, no transcript), ?includeState=alive the split liveness shape (`running` = a turn in flight, `alive` = the child exists; every other `includeState` value keeps the historical `running` = live-wrapper meaning)
   sessions/[id]/context/route.ts  GET ?leafId= — context for a specific leaf; answers a strong ETag for the exact bytes and 304 on a matching If-None-Match
+  sessions/[id]/route.ts          GET/PATCH ({ name } rename, { pinned, pinBefore? } pin/move)/DELETE session
+  sessions/[id]/context/route.ts  GET ?leafId= — context for a specific leaf
   sessions/[id]/matches/route.ts  GET ?q=&limit= — best `limit` search hits in the active conversation (best match, then newest); Load more asks for a longer prefix
   sessions/[id]/export/route.ts   GET exported HTML for a session
   sessions/[id]/local-file/route.ts GET ?uri=local://<file> → `{ path, sessionId }`: the absolute path of a file in the session's own local:// directory, resolved on the owning host's daemon, and the canonical session that owns it (a live alias resolves to its current id; the tab must store that, since the alias goes with its wrapper). The open_file host tool then reads it through /api/files with that `sessionId`; 400 `invalid_local_uri` / `not_a_file`, 404 `session_not_found` / `file_not_found`, 403 on a symlink out, 501 `workspace_unsupported` for a host daemon that predates `resolveLocalFile`
@@ -237,6 +239,8 @@ lib/
   session-content-search.ts  server: per-file transcript text cache (size+mtime) + searchSessions()
   session-search-matches.ts  shared types/constants of the sidebar's per-session search hits
   session-match-listing.ts   server: lists a session's search hits counted per rendered text node (remark parse)
+  session-pins.ts      pure pinned-session helpers: parse, pin/unpin, failed-toggle restore, Pinned-group partition (client + tests)
+  session-pin-registry.ts  on-disk pinned sessions (~/.omp/agent/omp-web/session-pins.json)
   session-resume.ts    running-session list for auto-resume after a restart
   web-auth.ts          password-hash check + session cookie signing
   web-auth-secret.ts   per-installation session-signing key (~/.omp/agent/omp-web/web-auth-secret.json)
@@ -313,7 +317,7 @@ scripts/
   build-binary.ts     `npm run build:binary`: compiles server/binary.ts (NODE_ENV define, no .env/bunfig autoload) into release/ompweb-<os>-<arch>/ beside dist/, public/, the KaTeX files, the omp runner (`ompweb-omp`, downloaded by `fetch-runner.ts` from the fork release `omp-runner.json` pins; not with `--no-runner`, which releases use: their installs fetch it themselves) and the licenses; archives it
   fetch-runner.ts     `bun scripts/fetch-runner.ts [--latest] [<os>-<arch> ...]`: downloads the pinned fork release's runner (default this machine's) into `release/runners/<tag>/`, SHA-256-checked, and prints its path; `pinnedRunner` is the one function build-binary.ts and smoke.ts call. `--latest` first rewrites `omp-runner.json` to the newest published fork release whose `ompweb-omp.json` names `RUNNER_PROTOCOL` and that attaches every platform's runner (what publish.yml and prerelease.yml record; never committed back, `GH_TOKEN` lifts the API rate limit)
   build-release-binaries.sh  the five release targets (one list), run by publish.yml and prerelease.yml (a prerelease per verified `main` commit, titled by build time; one concurrency group per commit, so no commit's run is dropped)
-  licenses.ts         the release's `licenses/`: license files of every npm package the server and client bundles hold (Bun.build metafiles; build-client.ts writes build/client-packages.json) and `bun-LICENSE-<version>.md`, the vendored license of the embedded Bun runtime. Bumping Bun: vendor its LICENSE.md for the new version, or build-binary.ts stops
+  licenses.ts         the release's `licenses/`: license files of every npm package the server and client bundles hold (Bun.build metafiles; build-client.ts writes build/client-packages.json) and `bun-LICENSE-<version>.md`, the vendored license of the embedded Bun runtime. Bumping Bun: vendor its LICENSE.md for the new version (build-binary.ts otherwise falls back to the newest vendored one with a warning, scripts/bun-license.ts)
 
 .github/workflows/verify-pr.yml  downloads the committed pin's runner (`fetch-runner.ts`) for the smoke tests, the binary build and the upgrade test; `publish.yml` and `prerelease.yml` pin the newest matching fork release first (`fetch-runner.ts --latest`) and record it in `omp-runner.json` of the build and in the release notes. There are no runner-only releases and no runner build here: the fork's `oml` build compiles and releases the runners (`ompweb-omp-<platform>[.exe]`, `ompweb-omp.sha256`, `ompweb-omp.json`)
 
@@ -1725,6 +1729,59 @@ during the wait.
 - Each project's session tree is capped at 5 roots with a show-more toggle;
   project rows are cards matching the session items' height/margins/accent
   treatment. Rows show no worktree/branch selector (see the Worktrees tab).
+
+### Pinned sessions (`lib/session-pins.ts`, `lib/session-pin-registry.ts`)
+- Pins are an ordered list of session ids in `~/.omp/agent/omp-web/session-pins.json`
+  (temp-file + rename), never a field in the session file: omp owns that file.
+  Server-side so every browser and device sees the same pins.
+- `GET /api/sessions` carries `pinnedSessionIds` (pin file read on every
+  request, filtered to listed sessions), so a pin from another device shows on
+  the next poll and the ETag changes with it. `PATCH /api/sessions/[id]`
+  `{ pinned }` pins (append) or unpins; `{ pinned: true, pinBefore }` places the
+  pin just before pinned session `pinBefore` (null, or a session no longer
+  pinned: last), moving it if already pinned, so a drag never writes the whole
+  list over another device's pins. Pinning needs the session on any host or
+  live, unpinning always succeeds so stale pins stay clearable. `DELETE` and
+  archive drop the pin, so a session restored from the archive comes back unpinned.
+- The pin file belongs to the web server, not a host: one ordered list across
+  hosts, and pinning never reaches the daemon. A pin on an unreachable host stays
+  in the file; it shows again while the host's last list or the host itself lists it.
+  A pinned remote row archives on its host like any session, which drops the pin.
+- With a remote host linked (host groups shown), the Pinned group still sits
+  above every host group and mixes hosts, so each pinned row names its host
+  after the title (`hostNodes`, built like a cluster member's project `node`:
+  `hostName`, status text while not online, `hostUnavailableReason`), dimmed
+  and described while that host's link is down. A single-host list names none.
+- A conversation omp moves to a new session id (a second process wrote its
+  file; rpc-manager `onSessionMove`, subscribed in `instrumentation.node.ts`)
+  keeps its pin in place under the new id (`moveSessionPin`); a branch, new or
+  switch is another conversation and keeps nothing.
+- At rest the sidebar shows a **Pinned** group above the workspaces (pin order,
+  flat rows; collapsed state in `localStorage` `omp-web:pinned-sessions-collapsed`)
+  and leaves pinned sessions out of their workspace's tree and activity counts,
+  so the group renders whenever the workspace rows do (also under a refresh
+  error banner, which keeps the last list). Pinned rows get the same row props
+  (unread, running, waiting for input, recently completed) as workspace rows.
+  While a search or the running filter is active, pinned sessions stay in their
+  workspaces so results read as one ranked list. Pin/Unpin is one click on the
+  row (`.session-item-pin-button`, shown in place of the timestamp on hover or
+  keyboard focus, pointer devices only) and sits first in the session context
+  menu (shortcut P); waiting-for-input and unsent-draft marks stay beside the title.
+- Session rows drag (`SESSION_DRAG_TYPE`, the id; never `text/plain`, so a row
+  does not drop as text into the composer) onto the Pinned group: a pinned row
+  makes the session take that row's place (`pinBeforeForDrop`: after the target
+  when a pinned session moves down, before it otherwise), the header pins it
+  last. With nothing pinned, the group shows as a "Drop here to pin" zone while
+  a session drag is under way (state set a tick after `dragstart`, which must
+  not change the DOM in Chrome). Drag is off while filtering (no Pinned group
+  then). Pinned rows' menus add Move up/down, the keyboard and touch path.
+- Every pin write (toggle, drop, move) goes through `writeSessionPin`: optimistic,
+  and reverted on failure (a failed write leaves the server ETag unchanged, so a
+  refresh alone would not). The revert (`restoreSessionPin` after removing the
+  session) undoes only that session, back in its old place, and reads the list
+  from a ref mirrored on every write, never from a state updater. The failed
+  write then refetches the list without `If-None-Match`, so the server's pins
+  win if another device changed the same pin meanwhile.
 
 ### Clone a repository as a new workspace (`/api/projects/clone`)
 - The Add-workspace `DirectoryPicker` takes an optional Git URL; "Clone here"
