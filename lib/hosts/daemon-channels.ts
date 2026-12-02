@@ -602,6 +602,9 @@ export class ChannelTable {
     if (moving && moving.transfer !== options?.moveTransfer) {
       throw new HostOpError(409, "session_busy", "This session is currently being moved");
     }
+    if (!moving && options?.moveTransfer !== undefined) {
+      throw new HostOpError(409, "move_reservation_lost", "The move no longer holds this session, so it was left unchanged");
+    }
     const { promise, resolve } = Promise.withResolvers<void>();
     const keys = new Set([id]);
     const protect = (channel?: Channel) => {
