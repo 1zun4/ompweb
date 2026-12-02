@@ -131,7 +131,7 @@ export interface SessionOps {
   readSubagentTranscript(id: string, subagentId: string, mode: "page" | "completion", cursor: number): Promise<OpResult<unknown>>;
   renameSessionFile(id: string, title: string, source?: SessionTitleSource): Promise<OpResult<null>>;
   /** `liveSessionIds`: sessions main has a live omp process for; their files are never rewritten. */
-  deleteSession(id: string, liveSessionIds: string[]): Promise<OpResult<{ skippedChildren?: Array<{ id: string; reason: string }> }>>;
+  deleteSession(id: string, liveSessionIds: string[], moveTransfer?: string): Promise<OpResult<{ skippedChildren?: Array<{ id: string; reason: string }> }>>;
   archiveSession(id: string): Promise<OpResult<{ archivedPath: string }>>;
   /** Packs a session for a move (`omp session pack`); `transfer` names the archive on this host until it is unpacked or discarded. */
   packSession(id: string): Promise<OpResult<{ transfer: string; bytes: number; home: string; platform: string }>>;

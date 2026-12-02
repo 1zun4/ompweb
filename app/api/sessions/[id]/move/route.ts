@@ -124,19 +124,23 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 
     // The session now lives on the target; a copy left behind would be listed twice.
     if (!sameHost) {
-      const retired = await source.sessionOps.finishSessionMove(id, transfer, destinationLabel).catch(opFailure);
-      invalidateHostSessionList(source.id);
-      if (!retired.ok && retired.code !== "session_not_found") {
-        const removed = await target.sessionOps.deleteSession(sessionId, getLiveRpcSessionIds()).catch(opFailure);
-        invalidateHostSessionList(target.id);
-        if (!removed.ok) {
-          console.warn(`[omp-web] session ${id} is on ${source.label} and ${target.label}: retiring failed (${retired.error}), removing the new copy failed (${removed.error})`);
-          return Response.json({
-            error: `The session is now on both ${source.label} and ${target.label}: ${source.label} kept its copy (${retired.error}) and removing the new copy on ${target.label} failed (${removed.error})`,
-            code: "move_incomplete",
-          }, { status: 500 });
+      try {
+        const retired = await source.sessionOps.finishSessionMove(id, transfer, destinationLabel).catch(opFailure);
+        invalidateHostSessionList(source.id);
+        if (!retired.ok && retired.code !== "session_not_found") {
+          const removed = await target.sessionOps.deleteSession(sessionId, getLiveRpcSessionIds(), transfer).catch(opFailure);
+          invalidateHostSessionList(target.id);
+          if (!removed.ok) {
+            console.warn(`[omp-web] session ${id} is on ${source.label} and ${target.label}: retiring failed (${retired.error}), removing the new copy failed (${removed.error})`);
+            return Response.json({
+              error: `The session is now on both ${source.label} and ${target.label}: ${source.label} kept its copy (${retired.error}) and removing the new copy on ${target.label} failed (${removed.error})`,
+              code: "move_incomplete",
+            }, { status: 500 });
+          }
+          return opErrorResponse(retired);
         }
-        return opErrorResponse(retired);
+      } finally {
+        await target.sessionOps.discardSessionPack(transfer).catch(() => {});
       }
     }
     clearExitedRpcSession(id);

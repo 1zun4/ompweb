@@ -460,7 +460,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         if (typeof args.id !== "string") throw new HostOpError(400, "invalid_request", "Invalid session id");
         const result = await channels.mutateSession<unknown>(args.id, (id, liveIds) => op === "deleteSession"
           ? sessionOps.deleteSession(id, [...new Set([...(Array.isArray(args.liveSessionIds) ? args.liveSessionIds.filter((value): value is string => typeof value === "string") : []), ...liveIds])])
-          : sessionOps.archiveSession(id));
+          : sessionOps.archiveSession(id), { moveTransfer: typeof args.moveTransfer === "string" ? args.moveTransfer : undefined });
         if (!(isRecord(result) && result.ok === false)) sessionsChanged();
         return result;
       }
@@ -489,13 +489,19 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         }
       }
       case "unpackSession": {
+        let result: unknown;
         try {
-          const result = await sessionOps.unpackSession(args.transfer as string, args.cwd as string, args.move as Parameters<typeof sessionOps.unpackSession>[2]);
-          if (!(isRecord(result) && result.ok === false)) sessionsChanged();
-          return result;
+          result = await sessionOps.unpackSession(args.transfer as string, args.cwd as string, args.move as Parameters<typeof sessionOps.unpackSession>[2]);
         } finally {
           if (typeof args.transfer === "string") channels.releaseMove(args.transfer);
         }
+        if (isRecord(result) && result.ok === true) {
+          if (typeof args.transfer === "string" && isRecord(args.move) && args.move.from !== null && isRecord(result.value) && typeof result.value.sessionId === "string") {
+            channels.reserveMove(link, result.value.sessionId, args.transfer);
+          }
+          sessionsChanged();
+        }
+        return result;
       }
       case "discardSessionPack": {
         try {

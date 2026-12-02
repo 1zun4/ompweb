@@ -102,7 +102,7 @@ export const SESSION_OP_PARAMS: { readonly [K in keyof SessionOps]: readonly str
   readSubagentHistory: ["id"],
   readSubagentTranscript: ["id", "subagentId", "mode", "cursor"],
   renameSessionFile: ["id", "title", "source"],
-  deleteSession: ["id", "liveSessionIds"],
+  deleteSession: ["id", "liveSessionIds", "moveTransfer"],
   archiveSession: ["id"],
   packSession: ["id"],
   readSessionPack: ["transfer", "offset"],
