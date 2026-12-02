@@ -9,7 +9,7 @@ import { ProjectLaunchConfigDialog } from "./ProjectLaunchConfigDialog";
 import { ProviderUsageBar } from "./ProviderUsageBar";
 import { Tooltip } from "./ui/primitives";
 import { toast } from "./ui/toast";
-import { clearLastOpenSession, setLastOpenSession, workspaceKeyOf } from "@/lib/workspace-memory";
+import { workspaceKeyOf } from "@/lib/workspace-memory";
 import { LOCAL_HOST_ID, foldedHostProjectKey, groupProjectsByHost, groupSessionsByProject, hostProjectKey, projectIdentity, projectTargetId, nextPinOrder, orderProjects, projectActivityCounts, remoteHostId, type ProjectSortMode } from "@/lib/project-ordering";
 import { isLinkUp } from "@/lib/hosts/host";
 import { useHostRows } from "@/hooks/useHostRows";
@@ -35,6 +35,7 @@ import {
   INITIAL_RESTORE_MAX_ATTEMPTS,
   INITIAL_RESTORE_RETRY_MS,
   MAX_PROJECT_SESSIONS,
+  UNREAD_SESSIONS_STORAGE_KEY,
   buildSessionTree,
   livePlace,
   loadExpandedProjects,
@@ -52,7 +53,7 @@ import {
   hostsCameOnline,
 } from "./SessionSidebar-helpers";
 import { OmpWebTitle, SIDEBAR_BUTTON_TRANSITION, SidebarIconButton, SidebarPortalMenu } from "./SessionSidebar-chrome";
-import { HostGroup, ProjectRow, type DraggedSession } from "./SessionSidebar-rows";
+import { HostGroup, ProjectRow } from "./SessionSidebar-rows";
 
 /** Deadline for one /api/sessions fetch. A wedged-but-listening server never
  * answers; without this the initial spinner would pend forever. */
@@ -97,8 +98,6 @@ interface Props {
   usageVisible?: boolean;
   /** Opens the app settings (pinned sidebar footer row). */
   onOpenSettings?: () => void;
-  /** Opens Settings → API Keys & Providers on one provider (provider usage rows). */
-  onOpenProviderSettings?: (provider: string) => void;
   /** True when an omp/ompweb update is available — shows a badge on the gear. */
   updateAvailable?: boolean;
   /** Opens the archived sessions browser. */
@@ -145,7 +144,7 @@ function loadCollapsedHosts(): Set<string> {
   }
 }
 
-export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, optimisticSession, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, usageVisible = true, onOpenSettings, onOpenProviderSettings, onOpenArchive, navigation, updateAvailable, settingsOpen = false, onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
+export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, optimisticSession, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, usageVisible = true, onOpenSettings, onOpenArchive, navigation, updateAvailable, settingsOpen = false, onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
 
 
   const { t } = useI18n();
@@ -163,10 +162,6 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
   }, [hosts, pools]);
   const selectedWorkspaceRef = useRef("");
   selectedWorkspaceRef.current = hostProjectKey(selectedHostId, selectedCwd ?? "");
-  const selectedSessionIdRef = useRef(selectedSessionId);
-  selectedSessionIdRef.current = selectedSessionId;
-  const allSessionsRef = useRef(allSessions);
-  allSessionsRef.current = allSessions;
   // Host group headers only exist once a remote host is linked.
   const showHostGroups = hostList.some((host) => host.id !== LOCAL_HOST_ID);
   // The server renders no groups; collapse state is read after mount.
@@ -507,6 +502,14 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     };
   }, [loadSessions]);
 
+  // The green check ("finished in the background, not opened yet") comes from
+  // this running-to-idle comparison, per browser. Two known boundaries:
+  // - A run that starts and finishes while every tab of this browser is closed
+  //   is never seen leaving the running set, so it gets no check.
+  // - When omp moves a running conversation to a new session id, the running
+  //   channel lists only the new id, so (by reading the code) the old id can
+  //   read as finished here and its preserved file get a check. Telling a move
+  //   from a finish needs the channel to carry the move, which it does not.
   useEffect(() => {
     const previous = previousRunningSessionIdsRef.current;
     const allCompleted = [...previous].filter((id) => !runningSessionIds.has(id));
@@ -554,6 +557,21 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
       next.delete(selectedSessionId);
       return next;
     });
+  }, [selectedSessionId]);
+  // Keep this browser's other tabs in step: opening a finished session in one
+  // tab clears its check everywhere. The session open in this tab counts as
+  // seen, so it never adopts a check (dropping it is written back).
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== UNREAD_SESSIONS_STORAGE_KEY) return;
+      const stored = loadUnreadSessionIds();
+      // Write the drop back here: when this tab's set already equals the rest,
+      // no state change would reach the persistence effect.
+      if (selectedSessionId && stored.delete(selectedSessionId)) saveUnreadSessionIds(stored);
+      setUnreadSessionIds((prev) => (prev.size === stored.size && [...stored].every((id) => prev.has(id)) ? prev : stored));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, [selectedSessionId]);
 
 
@@ -1457,41 +1475,9 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
   // Stable callbacks for the session list so memoized children don't re-render
   // on every parent state change.
   const handleSessionDeleted = useCallback((id: string) => {
-    const deleted = allSessions.find((session) => session.id === id);
-    if (deleted) clearLastOpenSession(hostProjectKey(deleted.hostId, workspaceKeyOf(deleted)));
     onSessionDeleted?.(id);
     loadSessions();
-  }, [allSessions, onSessionDeleted, loadSessions]);
-
-  const handleSessionDrop = useCallback(async (dragged: DraggedSession, project: ManagedProject) => {
-    if (hostOf(dragged) === hostOf(project) && comparableProjectPath(dragged.projectRoot ?? dragged.cwd) === comparableProjectPath(project.path)) return;
-    const name = project.alias ?? project.name ?? projectLabel(project.path);
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(dragged.id)}/move`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hostId: hostOf(project), cwd: project.path }),
-      });
-      const data = await res.json().catch(() => ({})) as { sessionId?: string; hostId?: string; cwd?: string; projectRoot?: string; staleCopy?: string; error?: string; code?: string };
-      if (!res.ok || !data.sessionId) {
-        toast.error(t("sessionSidebar.moveFailed"), formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
-        return;
-      }
-      toast.success(t("sessionSidebar.moved", { name }), data.staleCopy ? t("sessionSidebar.moveStaleCopy", { error: data.staleCopy }) : undefined);
-      const moved = allSessionsRef.current.find((session) => session.id === dragged.id);
-      if (moved && selectedSessionIdRef.current === dragged.id) {
-        handleSelectSessionFromList({ ...moved, id: data.sessionId, hostId: data.hostId, cwd: data.cwd ?? project.path, projectRoot: data.projectRoot, poolId: undefined, projectId: undefined, projectKey: undefined, worktreeBranch: undefined });
-      }
-      loadSessions();
-    } catch (error) {
-      toast.error(t("sessionSidebar.moveFailed"), error instanceof Error ? error.message : String(error));
-    }
-  }, [handleSelectSessionFromList, loadSessions, t]);
-
-  useEffect(() => {
-    const selected = allSessions.find((session) => session.id === selectedSessionId);
-    if (selected) setLastOpenSession(hostProjectKey(selected.hostId, workspaceKeyOf(selected)), selected.id);
-  }, [allSessions, selectedSessionId]);
+  }, [onSessionDeleted, loadSessions]);
 
   return (
     <div className="sidebar-shell" style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden", paddingBottom: "env(safe-area-inset-bottom)" }}>
@@ -1861,7 +1847,6 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
                   awaitingInputIds={awaitingInputIds}
                   unreadSessionIds={unreadSessionIds}
                   exitedSessions={exitedSessions}
-                  recentlyCompletedIds={effectiveRecentCompletedSet}
                   relativeTimeNow={relativeTimeNow}
                   onActivate={activateProject}
                   onToggleExpand={toggleProjectExpanded}
@@ -1874,7 +1859,6 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
                   pinnable={pinsActive}
                   onTogglePin={handleTogglePin}
                   isDragTarget={draggedProject !== null && projectTargetId(draggedProject, pools) === projectTargetId(project, pools) && projectIdentity(draggedProject) !== projectKey && (!pinsActive || project.pinOrder !== undefined)}
-                  onDropSession={project.poolId || hostUnavailableReason(hostOf(project)) ? undefined : handleSessionDrop}
                   removeBusy={removeProjectKey === projectKey}
                   onSelectSession={handleSelectSessionFromList}
                   searchQuery={trimmedSearchQuery || undefined}
@@ -1911,7 +1895,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
         </div>
 
       {/* Provider usage bar — pinned above Settings */}
-      {usageVisible && <ProviderUsageBar onOpenProvider={onOpenProviderSettings} />}
+      {usageVisible && <ProviderUsageBar />}
       {/* Pinned footer: Settings */}
       <div style={{ borderTop: "1px solid var(--border)", flexShrink: 0 }}>
         <button

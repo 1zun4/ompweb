@@ -30,6 +30,7 @@ import {
   MAX_SESSION_LOAD_BYTES,
   parseTitleSlotLine,
   readSessionHeaderSync,
+  scanSessionInfoCached,
   setSessionTitle,
   writeSessionFileAtomicSync,
 } from "../omp/session-files";
@@ -37,7 +38,6 @@ import { readModelsConfig } from "../omp/models-config";
 import { getSessionsDir } from "../omp/paths";
 import { preparePoolProject, type PreparedPoolProject } from "../pooled-projects";
 import { projectIdentityKey, sessionPathKey } from "../paths";
-import { discardSessionPack, packSessionFile, readSessionPack, retireMovedSession, unpackSessionPack, writeSessionPack, type SessionMoveOrigin } from "./session-transfer";
 import {
   hideProject,
   loadProjectRegistry,
@@ -50,6 +50,7 @@ import {
 } from "../project-registry";
 import {
   buildSessionContext,
+  buildSessionContextSummary,
   getSessionContextBoundary,
   getSessionEntries,
   getSessionEntriesForDisplayAsync,
@@ -78,6 +79,9 @@ export type OpResult<T> = { ok: true; value: T } | { ok: false; status: number; 
 export interface SessionReadOptions {
   deferThinking: boolean;
   deferMedia: boolean;
+  /** Navigation-only shape (`?meta=1`): `context` is null and `info` carries
+   *  the branch's model/thinking level and the conversation's activity time. */
+  meta?: boolean;
 }
 
 export interface ContextReadOptions extends SessionReadOptions {
@@ -92,10 +96,17 @@ export interface ContextReadOptions extends SessionReadOptions {
 /** `GET /api/sessions/[id]` minus the route's `sessionId` and live `agent`. */
 export interface SessionReadValue {
   filePath: string;
-  info: Omit<SessionInfo, "lastMessageAt" | "projectRoot" | "projectKey" | "worktreeBranch">;
+  info: Omit<SessionInfo, "projectRoot" | "projectKey" | "worktreeBranch"> & {
+    /** `?meta=1` only: the branch's model choice and reasoning level. */
+    model?: SessionContext["model"];
+    thinkingLevel?: string;
+    observedThinkingLevel?: string;
+    configuredThinkingLevel?: string;
+  };
   leafId: string | null;
   tree: unknown[];
-  context: SessionContext;
+  /** null in the `?meta=1` navigation shape. */
+  context: SessionContext | null;
 }
 
 export interface ProjectUpdate {
@@ -121,17 +132,6 @@ export interface SessionOps {
   /** `liveSessionIds`: sessions main has a live omp process for; their files are never rewritten. */
   deleteSession(id: string, liveSessionIds: string[]): Promise<OpResult<{ skippedChildren?: Array<{ id: string; reason: string }> }>>;
   archiveSession(id: string): Promise<OpResult<{ archivedPath: string }>>;
-  /** Packs a session for a move (`omp session pack`); `transfer` names the archive on this host until it is unpacked or discarded. */
-  packSession(id: string): Promise<OpResult<{ transfer: string; bytes: number; home: string; platform: string }>>;
-  /** Up to SESSION_PACK_CHUNK_BYTES of a packed archive from `offset`. */
-  readSessionPack(transfer: string, offset: number): Promise<OpResult<Uint8Array>>;
-  /** Appends a base64 chunk to an archive arriving from another host; `offset` must be its current size. */
-  writeSessionPack(transfer: string, offset: number, data: string): Promise<OpResult<{ bytes: number }>>;
-  /** Lands archive `transfer` in workspace `cwd` (`omp session unpack`) and tells the session where it came from. */
-  unpackSession(transfer: string, cwd: string, move: SessionMoveOrigin): Promise<OpResult<{ sessionId: string }>>;
-  /** After the session arrived on host `to`: marks this copy moved (resuming it forks) and archives it. */
-  finishSessionMove(id: string, transfer: string, to: string): Promise<OpResult<null>>;
-  discardSessionPack(transfer: string): Promise<OpResult<null>>;
   /** This host's archive, newest first (browser entries; no hostId). */
   listArchives(): Promise<ArchivedSessionInfo[]>;
   /** Admit one restore: `restoreArchive` starts only under a claim token reserved here and not fenced since. `instance`
@@ -213,6 +213,27 @@ function branchPreviewForEntry(entry: { id?: string; type?: string; message?: un
   if (!text) text = message.role === "assistant" ? "[assistant]" : "message";
   const role = message.role === "user" || message.role === "assistant" ? message.role : undefined;
   return { ...(role ? { role } : {}), text };
+}
+
+/** First `{type:"text"}` block's text in a message content array ("" when none). */
+function textBlockText(content: readonly unknown[]): string {
+  for (const block of content) {
+    if (block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block && typeof block.text === "string") {
+      return block.text;
+    }
+  }
+  return "";
+}
+
+/** `info.firstMessage`: the first user message's text, with the "(no messages)" fallback. */
+function firstUserMessageText(messages: ReadonlyArray<{ role?: string; content?: unknown }>): string {
+  const message = messages.find((entry) => entry.role === "user");
+  if (!message) return "(no messages)";
+  const content = message.content;
+  const text = typeof content === "string"
+    ? content
+    : Array.isArray(content) ? textBlockText(content) : "";
+  return text || "(no messages)";
 }
 
 /**
@@ -400,7 +421,7 @@ export const sessionOps: SessionOps = {
   },
   listSessionIdsForRestore: async () => listSessionIdsForRestore(),
 
-  async readSession(id, { deferThinking, deferMedia: deferToolResultImages }) {
+  async readSession(id, { deferThinking, deferMedia: deferToolResultImages, meta }) {
     const filePath = await resolveSessionPath(id);
     if (!filePath) return sessionNotFound();
     try {
@@ -412,14 +433,21 @@ export const sessionOps: SessionOps = {
       const displayEntries = await getSessionEntriesForDisplayAsync(filePath, { skipToolResultImages: deferToolResultImages });
       const leafId = getLeafEntryId(displayEntries);
       const tree = projectTreeForResponse(buildSessionTree(displayEntries));
-      const context = buildSessionContext(displayEntries, leafId, { deferThinking, deferToolResultImages });
+      // ?meta=1 is the navigation shape: the tree and leaf the native client
+      // reads from this route, without the second transcript copy. The context
+      // stays on /api/sessions/[id]/context, which defers media/thinking and
+      // answers 304. Without the parameter the historical shape is unchanged.
+      const context = meta ? null : buildSessionContext(displayEntries, leafId, { deferThinking, deferToolResultImages });
+      const summary = meta ? buildSessionContextSummary(displayEntries, leafId, { deferThinking, deferToolResultImages }) : null;
+      // Same scan the session list uses (memoized on size+mtime), so the
+      // detail's activity time cannot diverge from the sidebar's.
+      const lastMessageAt = meta ? scanSessionInfoCached(filePath)?.lastMessageAt?.toISOString() : undefined;
 
       let modified = header.timestamp ?? new Date().toISOString();
       try { modified = statSync(filePath).mtime.toISOString(); } catch { /* use header timestamp */ }
       const parentSessionId = header.parentSession
         ? await resolveParentSessionId(header.parentSession)
         : undefined;
-      const firstUser = context.messages.find((m) => m.role === "user");
       const info = {
         path: filePath,
         id: header.id,
@@ -427,14 +455,18 @@ export const sessionOps: SessionOps = {
         name: header.title,
         created: header.timestamp,
         modified,
-        messageCount: context.messages.length,
-        firstMessage: firstUser
-          ? (() => {
-              const c = (firstUser as { content: unknown }).content;
-              return typeof c === "string" ? c : (Array.isArray(c) ? (c.find((b: { type: string }) => b.type === "text") as { text: string } | undefined)?.text ?? "" : "") || "(no messages)";
-            })()
-          : "(no messages)",
+        messageCount: context ? context.messages.length : summary!.messageCount,
+        firstMessage: context ? firstUserMessageText(context.messages) : summary!.firstMessage,
         parentSessionId,
+        // The meta shape has no `context`, so the branch's model/thinking
+        // level and the conversation's activity time ride in `info` instead.
+        ...(summary ? {
+          model: summary.model,
+          thinkingLevel: summary.thinkingLevel,
+          observedThinkingLevel: summary.observedThinkingLevel,
+          configuredThinkingLevel: summary.configuredThinkingLevel,
+          ...(lastMessageAt ? { lastMessageAt } : {}),
+        } : {}),
       };
       return ok({ filePath, info, leafId, tree, context });
     } catch (error) {
@@ -654,35 +686,6 @@ export const sessionOps: SessionOps = {
     return ok({ archivedPath });
   },
 
-  async packSession(id) {
-    const filePath = await resolveSessionPath(id);
-    if (!filePath) return sessionNotFound();
-    return packSessionFile(filePath);
-  },
-
-  readSessionPack,
-  writeSessionPack,
-
-  async unpackSession(transfer, cwd, move) {
-    const result = await unpackSessionPack(transfer, cwd, move);
-    if (result.ok) {
-      invalidateSessionPathCache(result.value.sessionId);
-      invalidateSessionListCache();
-    }
-    return result;
-  },
-
-  async finishSessionMove(id, transfer, to) {
-    const filePath = await resolveSessionPath(id);
-    if (!filePath) return sessionNotFound();
-    const result = await retireMovedSession(filePath, transfer, to);
-    invalidateSessionPathCache(id);
-    invalidateSessionListCache();
-    return result;
-  },
-
-  discardSessionPack: async (transfer) => discardSessionPack(transfer),
-
   async listArchives() {
     return listArchivedSessionInfos();
   },
@@ -764,7 +767,7 @@ export const sessionOps: SessionOps = {
       const next = upsertProject(loadProjectRegistry(), projectRoot, new Date().toISOString(), launchConfig);
       saveProjectRegistry(next);
       const entry = next.projects.find((p) => comparableProjectPath(p.path) === comparableProjectPath(projectRoot))!;
-      return ok({ path: entry.path, addedAt: entry.addedAt, launchConfig: entry.launchConfig });
+      return ok({ path: entry.path, addedAt: entry.addedAt, alias: entry.alias, sortOrder: entry.sortOrder, pinOrder: entry.pinOrder, launchConfig: entry.launchConfig });
     } catch (error) {
       if (error instanceof ProjectPathError) return fail(400, error.code, error.message);
       throw error;

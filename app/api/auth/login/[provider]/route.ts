@@ -3,11 +3,10 @@ import { invalidateModelsCache } from "@/lib/models-cache";
 import { enableProvider } from "@/lib/omp/model-roles";
 import { RpcProcess, type RpcFrame } from "@/lib/omp/rpc-process";
 import { disposeUtilityRpc } from "@/lib/omp/rpc-utility";
-import { invalidateUsageCache } from "@/lib/provider-usage";
 
 /**
  * Interactive login over a dedicated headless runner. The runner drives the
- * flow with login frames (runner/src/commands/agents.ts): `login_open_url`
+ * flow with login frames (packages/ompweb-runner/src/commands/agents.ts of the oh-my-pi fork): `login_open_url`
  * carries the OAuth URL, `login_input` asks for the pasted code/redirect URL,
  * `login_progress` reports progress. The SSE stream keeps pi-web's event names
  * (auth, prompt_request, progress, success, error, cancelled) so the client
@@ -15,8 +14,7 @@ import { invalidateUsageCache } from "@/lib/provider-usage";
  * `login_input_response` frame.
  */
 
-// Extensions stay on: plugins register their own OAuth providers (antigravity-acp-provider).
-const LOGIN_EXTRA_ARGS = ["--no-session", "--no-skills", "--no-lsp"];
+const LOGIN_EXTRA_ARGS = ["--no-session", "--no-extensions", "--no-skills", "--no-lsp"];
 const READY_TIMEOUT_MS = 60_000;
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 const HEARTBEAT_MS = 30_000;
@@ -166,7 +164,6 @@ export async function GET(
         await child.sendCommand({ type: "login", providerId: provider }, LOGIN_TIMEOUT_MS);
         enableProvider(provider);
         invalidateModelsCache();
-        invalidateUsageCache();
         disposeUtilityRpc();
         send({ type: "success" });
       } catch (error) {

@@ -80,38 +80,6 @@ export function readAnthropicSlowMode(): boolean {
   }
 }
 
-/** omp's `auth.accountPolicies` (entries kept as written) and the global `retry.usageReservePct`. */
-export function readAccountPolicyConfig(): { policies: unknown[]; reservePct: number } {
-  const data = readDocument().doc.toJS();
-  if (!isRecord(data)) return { policies: [], reservePct: 10 };
-  const auth = isRecord(data.auth) ? data.auth : {};
-  const retry = isRecord(data.retry) ? data.retry : {};
-  // omp's migration also accepts top-level dotted keys, nested values winning.
-  const policies = auth.accountPolicies ?? data["auth.accountPolicies"];
-  const reservePct = retry.usageReservePct ?? data["retry.usageReservePct"];
-  return {
-    policies: Array.isArray(policies) ? policies : [],
-    reservePct: typeof reservePct === "number" && Number.isFinite(reservePct) ? Math.max(0, Math.min(100, reservePct)) : 10,
-  };
-}
-
-export function writeAccountPolicies(policies: unknown[]): void {
-  const { path, doc } = readDocument();
-  if (doc.contents !== null && !isMap(doc.contents)) throw new Error(`${path} must contain a YAML mapping`);
-  if (policies.length > 0) doc.setIn(["auth", "accountPolicies"], policies);
-  else {
-    doc.deleteIn(["auth", "accountPolicies"]);
-    const auth = doc.get("auth");
-    if (isMap(auth) && auth.items.length === 0) doc.delete("auth");
-  }
-  // A dotted key would otherwise hand the old policies back once the nested one is gone.
-  doc.delete("auth.accountPolicies");
-  mkdirSync(dirname(path), { recursive: true });
-  const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(temp, doc.toString(), "utf8");
-  renameSync(temp, path);
-}
-
 /** Returns the persisted native OMP values only; omitted keys keep OMP defaults. */
 export function readNativeSettings(): { path: string; settings: NativeSettings } {
   const { path, doc } = readDocument();
@@ -206,6 +174,60 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
   };
 }
 
+/**
+ * The only keys writeNativeSettings may write, per section — mirroring the
+ * read allowlist in readNativeSettings. Validation below type-checks known
+ * keys but used to loop every key of these sections straight into the
+ * document, so an unvalidated key (e.g. `mcp.evilKey`) persisted into omp's
+ * config.yml. Unknown keys are rejected, never silently written.
+ */
+const SECTION_KEYS: Record<string, readonly string[]> = {
+  advisor: ["enabled", "subagents", "syncBacklog", "immuneTurns"],
+  retry: ["enabled", "maxRetries", "modelFallback", "fallbackRevertPolicy", "fallbackChains"],
+  compaction: ["enabled", "midTurnEnabled", "methodOrder", "autoContinue", "keepRecentTokens"],
+  memory: ["backend"],
+  autolearn: ["enabled", "autoContinue", "minToolCalls"],
+  mnemopi: ["scoping", "autoRecall", "autoRetain", "noEmbeddings"],
+  mcp: ["enableProjectConfig", "renderMarkdownResults", "notifications", "notificationDebounceMs"],
+};
+
+function assertSectionKeys(section: string, value: unknown): void {
+  if (value === undefined) return;
+  const allowed = new Set(SECTION_KEYS[section]);
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (!allowed.has(key)) throw new Error(`Unsupported ${section} setting: ${key}`);
+  }
+}
+
+/** Copy of `settings` containing only keys writeNativeSettings may persist. */
+function filteredSettings(settings: NativeSettings): NativeSettings {
+  const out: NativeSettings = {};
+  for (const key of ["defaultThinkingLevel", "hideThinkingBlock", "externalThinking", "textVerbosity", "personality", "enabledModels", "disabledProviders", "modelProviderOrder"] as const) {
+    if (settings[key] !== undefined) (out as Record<string, unknown>)[key] = settings[key];
+  }
+  if (settings.providers?.autoThinkingSource !== undefined) {
+    out.providers = { autoThinkingSource: settings.providers.autoThinkingSource };
+  }
+  for (const section of Object.keys(SECTION_KEYS)) {
+    const value = (settings as Record<string, unknown>)[section];
+    if (!isRecord(value)) continue;
+    const allowed = new Set(SECTION_KEYS[section]);
+    const kept = Object.fromEntries(Object.entries(value).filter(([key]) => allowed.has(key)));
+    if (Object.keys(kept).length > 0) (out as Record<string, unknown>)[section] = kept;
+  }
+  if (settings.tools) {
+    const approval = settings.tools.approval;
+    out.tools = {
+      ...(settings.tools.approvalMode !== undefined ? { approvalMode: settings.tools.approvalMode } : {}),
+      ...(approval && (approval.bash !== undefined || approval.extension !== undefined) ? { approval: {
+        ...(approval.bash !== undefined ? { bash: approval.bash } : {}),
+        ...(approval.extension !== undefined ? { extension: approval.extension } : {}),
+      } } : {}),
+    };
+  }
+  return out;
+}
+
 /** Validates and applies a reviewed subset of OMP's global config schema. */
 export function writeNativeSettings(settings: NativeSettings): void {
   if (!isRecord(settings)) throw new Error("Settings must be an object");
@@ -266,12 +288,17 @@ export function writeNativeSettings(settings: NativeSettings): void {
   for (const [key, values] of Object.entries({ enabledModels: settings.enabledModels, disabledProviders: settings.disabledProviders, modelProviderOrder: settings.modelProviderOrder })) {
     if (values !== undefined && (!Array.isArray(values) || values.some((value) => typeof value !== "string" || !value.trim()))) throw new Error(`${key} must contain non-empty strings`);
   }
+  for (const section of Object.keys(SECTION_KEYS)) {
+    assertSectionKeys(section, (settings as Record<string, unknown>)[section]);
+  }
 
   const { path, doc } = readDocument();
   mkdirSync(dirname(path), { recursive: true });
   if (doc.contents === null) {
     const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(temp, stringify(settings), "utf8");
+    // An empty document used to stringify the caller's object verbatim,
+    // persisting every unknown key with it; write only the allowlisted copy.
+    writeFileSync(temp, stringify(filteredSettings(settings)), "utf8");
     renameSync(temp, path);
     return;
   }
