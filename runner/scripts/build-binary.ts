@@ -36,7 +36,7 @@ try {
 		for (const name of ["ompweb-omp", "omp"]) {
 			const outfile = path.join(runnerDir, "release", `${name}-${id}${extension}`);
 			await compileCodingAgent({
-				repoRoot: runnerDir,
+				repoRoot: name === "omp" ? sourceDir : runnerDir,
 				entrypoint: name === "omp" ? path.join(sourceDir, "packages", "coding-agent", "src", "cli.ts") : path.join(runnerDir, "src", "cli.ts"),
 				outfile,
 				native: target,

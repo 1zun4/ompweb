@@ -559,6 +559,7 @@ export class DictationBridge {
 		const callbacks: SttCallbacks = {
 			manualSubmit: true,
 			showStatus: () => {},
+			clearStatus: () => {},
 			showWarning: message => {
 				if (!capture.ended) capture.error = message;
 			},

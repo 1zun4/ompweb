@@ -18,9 +18,7 @@ export async function copyNativeAddon(sourceDir: string, packageDir: string, tar
 	// Setup fetches the pinned source; its validation module does not exist at script startup.
 	const { containsVersionStamp, containsLegacyVersionSentinel } = await import(pathToFileURL(path.join(nativeDir, "version-sentinel.js")).href);
 	const tag = `${target.platform}-${target.arch}`;
-	const names = target.arch === "x64"
-		? [`pi_natives.${tag}-modern.node`, `pi_natives.${tag}-baseline.node`]
-		: [`pi_natives.${tag}.node`];
+	const names = [`pi_natives.${tag}.node`, `pi_natives.${tag}-modern.node`, `pi_natives.${tag}-baseline.node`];
 	const files = (await fs.readdir(packageDir)).filter(file => names.includes(file));
 	if (files.length === 0) throw new Error(`No native addons found for ${tag}`);
 	for (const file of files) {
@@ -61,7 +59,7 @@ async function prepareOmpBuild(): Promise<void> {
 	const sourceDir = path.join(runnerDir, "vendor", "omp");
 
 	function patchSource(cwd: string): void {
-		for (const name of ["session-host", "chunk-paths"]) {
+		for (const name of ["session-host"]) {
 			const patch = path.join(runnerDir, "patches", `${name}.patch`);
 			const applied = Bun.spawnSync(["git", "apply", "--recount", "--reverse", "--check", patch], {
 				cwd, stdio: ["ignore", "pipe", "pipe"],

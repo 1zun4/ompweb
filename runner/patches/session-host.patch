@@ -1,65 +1,101 @@
 diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 9d2e1df..9340102 100644
 --- a/packages/coding-agent/src/main.ts
 +++ b/packages/coding-agent/src/main.ts
-@@ -1818,3 +1818,7 @@
+@@ -1673,8 +1673,11 @@ export async function buildSessionOptions(
+ 	return options;
+ }
+ 
 +export type SessionHostContext = Pick<CreateAgentSessionResult, "setToolUIContext" | "subagentEventBus" | "mcpManager">;
 +
- interface RunRootCommandDependencies {
+ export interface RunRootCommandDependencies {
  	createAgentSession?: typeof createAgentSession;
 +	runSessionHost?: (session: AgentSession, context: SessionHostContext) => Promise<void>;
  	discoverAuthStorage?: typeof discoverAuthStorage;
-@@ -1896,3 +1900,4 @@
+ 	selectSession?: SessionPicker;
+ 	runAcpMode?: RunAcpMode;
+@@ -1739,6 +1742,7 @@ export async function runRootCommand(
+ 			// Sessions answer `omp debug <action> <pid>`; one-shot subcommands never advertise it.
+ 			registerDebugSignal();
+ 		}
 +		const isSessionHost = deps.runSessionHost !== undefined;
  		const mode = parsedArgs.mode || "text";
  		// RPC owns stdin. Claim its singleton stream before plugin/extension discovery can load an in-process consumer.
- 		const rpcInput = mode === "rpc" || mode === "rpc-ui" ? claimRpcInput() : undefined;
-@@ -1930,3 +1935,3 @@
--		const isProtocolMode = mode === "rpc" || mode === "rpc-ui" || mode === "acp";
-+		const isProtocolMode = isSessionHost || mode === "rpc" || mode === "rpc-ui" || mode === "acp";
- 		// Protocol modes own stdin; treating it as prompt text would consume JSON-RPC frames before their transports start.
+ 		const rpcInput = isRpcMode(mode) ? claimRpcInput() : undefined;
+@@ -1766,15 +1770,16 @@ export async function runRootCommand(
+ 
+ 		let cwd = getProjectDir();
+ 		// Classified before opening storage so database connections pick the right busy timeout.
+-		const isProtocolMode = isRpcMode(mode) || mode === "acp";
++		const isProtocolMode = isSessionHost || isRpcMode(mode) || mode === "acp";
+ 		// Protocol modes own stdin; reading it as a prompt would consume JSON-RPC frames.
  		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
-@@ -1939,3 +1944,3 @@
--			(pipedInput !== undefined || !stdinIsTerminal) && !parsedArgs.print && parsedArgs.mode === undefined;
+ 		// Without a terminal on stdin the TUI cannot run: such a launch is always headless.
+ 		const autoPrint =
++			!isSessionHost &&
+ 			(pipedInput !== undefined || process.stdin.isTTY !== true) &&
+ 			!parsedArgs.print &&
+ 			parsedArgs.mode === undefined;
 -		const isInteractive = !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
-+			!isSessionHost && (pipedInput !== undefined || !stdinIsTerminal) && !parsedArgs.print && parsedArgs.mode === undefined;
 +		const isInteractive = !isSessionHost && !parsedArgs.print && !autoPrint && parsedArgs.mode === undefined;
- 		// The TUI owns the Tern pane or cmux workspace it draws in; an omp its commands start sees the claim and
-@@ -2008,3 +2013,3 @@
--		if (parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
-+		if (isSessionHost || parsedArgs.mode === "rpc" || parsedArgs.mode === "rpc-ui") {
- 			applyProtocolDefaults("rpc", settingsInstance);
- 		} else if (parsedArgs.mode === "acp") {
-@@ -2031,3 +2036,3 @@
--		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") {
-+		if (isSessionHost || parsedArgs.noPty || parsedArgs.mode === "rpc-ui") {
- 			Bun.env.PI_NO_PTY = "1";
+ 		// The TUI owns its Tern pane or cmux workspace; omp processes it starts keep their browser tabs out.
+ 		if (isInteractive) claimTerminal();
+ 		// Before session resolution, so a usage error leaves no forked/imported transcript behind.
+@@ -1820,7 +1825,7 @@ export async function runRootCommand(
+ 		if (parsedArgs.noJudge) cfgNoJudge.override(settingsInstance, true);
+ 		if (parsedArgs.noSpotlight) cfgNoSpotlight.override(settingsInstance, true);
+ 		if (parsedArgs.offline) cfgOffline.override(settingsInstance, true);
+-		if (isRpcMode(parsedArgs.mode)) applyProtocolDefaults("rpc", settingsInstance);
++		if (isSessionHost || isRpcMode(parsedArgs.mode)) applyProtocolDefaults("rpc", settingsInstance);
+ 		else if (parsedArgs.mode === "acp") applyProtocolDefaults("acp", settingsInstance);
+ 
+ 		const modelRegistry = logger.time(
+@@ -1828,8 +1833,8 @@ export async function runRootCommand(
+ 			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
+ 		);
+ 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
+-		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
+-		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
++		if (isSessionHost || parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
++		if (isSessionHost || parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
+ 
+ 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
+ 
+@@ -2117,7 +2122,7 @@ export async function runRootCommand(
+ 			return Object.assign(options, {
+ 				authStorage,
+ 				modelRegistry,
+-				hasUI: isInteractive || mode === "rpc-ui",
++				hasUI: isSessionHost || isInteractive || mode === "rpc-ui",
+ 				allowSessionModelFallback: isInteractive,
+ 				settingsApproval: isInteractive,
+ 				tuiTranscript: isInteractive,
+@@ -2510,7 +2515,7 @@ export async function runRootCommand(
+ 		for (const warning of modelRegistry.drainConfigWarnings()) startupWarning(warning);
+ 		if (modelRegistryError) notifs.push({ kind: "error", message: modelRegistryError.message });
+ 
+-		if (!isInteractive && !session.model) {
++		if (!isSessionHost && !isInteractive && !session.model) {
+ 			if (modelRegistryError) process.stderr.write(`${chalk.red(modelRegistryError.message)}\n\n`);
+ 			process.stderr.write(`${chalk.red(modelFallbackMessage || "No models available.")}\n`);
+ 			const availableModels = modelRegistry.getAvailable();
+@@ -2545,13 +2550,17 @@ export async function runRootCommand(
+ 			process.exit(1);
  		}
-@@ -2034,3 +2039,4 @@
- 		if (
-+			isSessionHost ||
- 			parsedArgs.noTitle ||
- 			parsedArgs.mode === "rpc" ||
-@@ -2409,3 +2415,3 @@
--			options.hasUI = isInteractive || mode === "rpc-ui";
-+			options.hasUI = isSessionHost || isInteractive || mode === "rpc-ui";
- 			options.allowSessionModelFallback = isInteractive;
- 			options.settingsApproval = isInteractive;
-@@ -2801,3 +2807,3 @@
--			if (!isInteractive && !session.model) {
-+			if (!isSessionHost && !isInteractive && !session.model) {
- 				if (modelRegistryError) {
- 					process.stderr.write(`${chalk.red(modelRegistryError.message)}\n\n`);
-@@ -2845,3 +2851,3 @@
--			if (mode === "rpc" || mode === "rpc-ui" || isInteractive) {
-+			if (isSessionHost || mode === "rpc" || mode === "rpc-ui" || isInteractive) {
- 				// Long-lived hosts apply on-disk config edits (config.yml, project
- 				// settings, `--config` overlays) live. No-op unless this is the
-@@ -2853,3 +2859,7 @@
--			if (mode === "rpc" || mode === "rpc-ui") {
-+			if (deps.runSessionHost) {
-+				stopStartupWatchdog();
-+				logger.endTiming();
-+				await deps.runSessionHost(session, { setToolUIContext, subagentEventBus, mcpManager });
-+			} else if (mode === "rpc" || mode === "rpc-ui") {
- 				// Branch-only protocol runner: keep RPC host code out of normal interactive startup.
- 				const runRpcMode: RunRpcMode = (await import("./modes/rpc/rpc-mode")).runRpcMode;
+ 
+-		if (isRpcMode(mode) || isInteractive) {
++		if (isSessionHost || isRpcMode(mode) || isInteractive) {
+ 			// Long-lived hosts apply on-disk config edits live (no-op unless this is the persisting global instance).
+ 			settingsInstance.startWatching();
+ 			postmortem.register("settings-file-watcher", () => settingsInstance.stopWatching(), { exitOnly: true });
+ 		}
+ 
+-		if (isRpcMode(mode)) {
++		if (deps.runSessionHost) {
++			stopStartupWatchdog();
++			logger.endTiming();
++			await deps.runSessionHost(session, { setToolUIContext, subagentEventBus, mcpManager });
++		} else if (isRpcMode(mode)) {
+ 			const { runRpcMode } = await import("./modes/rpc/rpc-mode");
+ 			stopStartupWatchdog();
+ 			logger.endTiming();

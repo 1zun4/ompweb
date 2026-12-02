@@ -28,7 +28,7 @@ import {
 	type WordCompletionMethod,
 	type WordCompletionQuery,
 	wordCompletionQuery,
-} from "@oh-my-pi/pi-tui/prompt/word-completion";
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/word-completion";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { BtwBridge, DictationBridge, type HostToolDefinition, HostToolBridge, HostUriBridge, type HostUriSchemeDefinition, LiveBridge } from "../host-bridge";
 import type { CommandContext, CommandTable, FrameTable } from "./types";

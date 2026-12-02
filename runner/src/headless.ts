@@ -10,20 +10,20 @@
  *   omp → host  {t:"extension_error", extensionPath, event, error}   an extension handler threw
  *   omp → host  {t:"extension_error", action, error}                 an extension's message send failed
  */
-import type { ExtensionUIContext, ExtensionUiComponent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type { ExtensionRows, ExtensionUIContext, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { timedOutAskDialogResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { SessionHostContext } from "@oh-my-pi/pi-coding-agent/main";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { type Terminal, TUI } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { logger } from "@oh-my-pi/pi-utils";
-import { type CustomFactory, HostChannel } from "./channel";
+import { type CustomFactory, HostChannel, isExtensionRows } from "./channel";
 
 // shortcut: custom components render at a fixed width; take the browser's width when a host sends one.
 const CUSTOM_COLUMNS = 100;
 const CUSTOM_ROWS = 40;
+const noopUi = createNoOpUIContext(() => false);
 
 let headless = false;
 let writeChannel: (line: string) => void = () => {};
@@ -49,70 +49,29 @@ export function enterHeadless(argv: string[]): string[] {
 	return argv.filter(arg => arg !== "--headless");
 }
 
-/** Byte sink: the stand-in TUI renders through `requestRender` below, never through a terminal. */
-class SinkTerminal implements Terminal {
-	start(): void {}
-	stop(): void {}
-	async drainInput(): Promise<void> {}
-	write(): void {}
-	get columns(): number {
-		return CUSTOM_COLUMNS;
-	}
-	get rows(): number {
-		return CUSTOM_ROWS;
-	}
-	get kittyProtocolActive(): boolean {
-		return false;
-	}
-	get kittyEnableSequence(): string | null {
-		return null;
-	}
-	moveBy(): void {}
-	hideCursor(): void {}
-	showCursor(): void {}
-	clearLine(): void {}
-	clearFromCursor(): void {}
-	clearScreen(): void {}
-	setTitle(): void {}
-	setProgress(): void {}
-	onAppearanceChange(): void {}
-	refreshAppearance(): void {}
-	get appearance(): undefined {
-		return undefined;
-	}
-}
-
-/** The `tui` a custom component gets: a render request renders it for the host. */
-class HostTui extends TUI {
-	readonly #render: () => void;
-	#scheduled = false;
-
-	constructor(render: () => void) {
-		super(new SinkTerminal());
-		this.#render = render;
-	}
-
-	override requestRender(): void {
-		if (this.#scheduled) return;
-		this.#scheduled = true;
-		queueMicrotask(() => {
-			this.#scheduled = false;
-			this.#render();
-		});
-	}
-}
-
-/** Show a custom component with the host as its only screen (`ExtensionUIContext.custom`). */
+/** Show a custom view with the host as its only screen (`ExtensionUIContext.custom`); only row views can be mirrored. */
 function showCustom<T>(factory: CustomFactory<T>, signal: AbortSignal | undefined): Promise<T> {
 	const { promise, resolve, reject } = Promise.withResolvers<T>();
-	let component: ExtensionUiComponent | undefined;
+	let view: ExtensionRows | undefined;
 	let closed = false;
-	const tui = new HostTui(() => component?.render(CUSTOM_COLUMNS));
+	let scheduled = false;
+	const ui: ExtensionUiHost = {
+		requestRender() {
+			if (scheduled) return;
+			scheduled = true;
+			queueMicrotask(() => {
+				scheduled = false;
+				view?.render(CUSTOM_COLUMNS);
+			});
+		},
+		size: () => ({ columns: CUSTOM_COLUMNS, rows: CUSTOM_ROWS }),
+		suspend: run => run(),
+	};
 	const finish = (settle: () => void) => {
 		if (closed) return;
 		closed = true;
 		signal?.removeEventListener("abort", onAbort);
-		component?.dispose?.();
+		view?.dispose?.();
 		settle();
 	};
 	const onAbort = () => finish(() => reject(signal?.reason ?? new DOMException("Dialog aborted", "AbortError")));
@@ -121,14 +80,18 @@ function showCustom<T>(factory: CustomFactory<T>, signal: AbortSignal | undefine
 		return promise;
 	}
 	signal?.addEventListener("abort", onAbort, { once: true });
-	Promise.try(() => factory(tui, theme, KeybindingsManager.inMemory(), result => finish(() => resolve(result))))
+	Promise.try(() => factory(ui, noopUi.theme, KeybindingsManager.inMemory(), result => finish(() => resolve(result))))
 		.then(created => {
+			if (!isExtensionRows(created)) {
+				finish(() => reject(new Error("Headless omp mirrors only row views (render(width)) of a custom UI")));
+				return;
+			}
 			if (closed) {
 				created.dispose?.();
 				return;
 			}
-			component = created;
-			tui.requestRender();
+			view = created;
+			ui.requestRender();
 		})
 		.catch(err => finish(() => reject(err)));
 	return promise;
@@ -159,15 +122,13 @@ function hostUi(channel: HostChannel): ExtensionUIContext {
 		setHeader: () => {},
 		addAutocompleteProvider: () => {},
 		get theme() {
-			return theme;
+			return noopUi.theme;
 		},
 		getAllThemes: async () => [],
 		getTheme: async () => undefined,
 		setTheme: async () => ({ success: false, error: "Theme switching is not supported in headless omp" }),
 		getToolsExpanded: () => false,
 		setToolsExpanded: () => {},
-		setEditorComponent: () => {},
-		getEditorComponent: () => undefined,
 	};
 }
 
