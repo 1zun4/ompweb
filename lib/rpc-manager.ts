@@ -7,6 +7,7 @@ import { applyMessageDelta, isDeltaUpdate, withStreamedArguments } from "./messa
 import { invalidateModelsCache } from "./models-cache";
 import { RpcCommandError, RpcCommandTimeoutError, RpcProcess, type RpcFrame } from "./omp/rpc-process";
 import type { RpcTransport } from "./omp/rpc-transport";
+import { SubagentStreamLimiter } from "./subagent-stream";
 import { cacheSessionPath } from "./session-reader";
 import { allowFileRoot } from "./file-access";
 import { loadWebServerSettings } from "./web-settings";
@@ -263,8 +264,6 @@ export function askAnswersProblem(answers: unknown, questions: unknown): string 
 const PASSTHROUGH_COMMANDS = new Set([
   "abort",
   "abort_and_prompt",
-  "set_thinking_level",
-  "cycle_thinking_level",
   "cycle_model",
   "get_available_models",
   "set_auto_compaction",
@@ -593,6 +592,10 @@ export class AgentSessionWrapper {
    * the same conversation moving to a sibling file, not a session switch. */
   private sessionMovePending = false;
   private unsubscribeFrames: (() => void) | null = null;
+  /** Slims and rate-limits subagent frames before they reach any tab (lib/subagent-stream.ts). */
+  private readonly subagentStream = new SubagentStreamLimiter((frame) => {
+    if (this._alive) this.emit(frame);
+  });
   private readonly detectNotification = createNotificationDetector();
   /** Agent activity since the last `session_settled`: background work may still run after the turn ended. */
   private unsettled = false;
@@ -1418,6 +1421,8 @@ export class AgentSessionWrapper {
         if (event.isTerminal !== false) {
           // A server dialog belongs to a tool call of this run; nobody can answer it after the run.
           this.dropServerUiRequests();
+          // Held-back progress must land before the run's end, never after it.
+          this.subagentStream.flushAll();
           this.streaming = false;
           this.promptRunning = false;
           this.awaitingAgentStart = false;
@@ -1602,7 +1607,8 @@ export class AgentSessionWrapper {
     }
 
     this.publishNotifications(event);
-    this.emit(event);
+    // Subagent frames are slimmed or held back (newest progress per child per second) before any tab sees them.
+    if (!this.subagentStream.push(event)) this.emit(event);
     notifyRunningChange({ refreshSessionList });
   }
 
@@ -2420,6 +2426,8 @@ export class AgentSessionWrapper {
       // `?systemPrompt=0` drops the ~13 KB prompt from the 15 s state poll.
       ...(includeSystemPrompt ? { systemPrompt: state.systemPrompt?.join("\n\n") ?? "" } : {}),
       thinkingLevel: state.thinkingLevel ?? "off",
+      observedThinkingLevel: state.thinkingLevel,
+      configuredThinkingLevel: state.configuredThinkingLevel ?? state.configured,
       // The child's per-family tier map is authoritative: it changes when the
       // model switches families (isFastModeEnabled is family-scoped) or when
       // the runtime auto-disables priority (e.g. after an Anthropic reject).
@@ -2973,6 +2981,20 @@ export class AgentSessionWrapper {
         }
       }
 
+      case "cycle_thinking_level":
+      case "set_thinking_level": {
+        try {
+          const result = await this.proc.sendCommand(command as { type: string }, preserveUnknownDelivery ? PROMPT_ACK_TIMEOUT_MS : undefined);
+          this.invalidateSessionLists();
+          return result ?? null;
+        } catch (error) {
+          if (error instanceof RpcCommandTimeoutError) {
+            throw new WebRpcError("OMP did not acknowledge the thinking level change. Check the session's current setting.", "thinking_level_timeout");
+          }
+          throw error;
+        }
+      }
+
       case "set_model": {
         const { provider, modelId } = command as { provider: string; modelId: string };
         const model = await this.proc.sendCommand<OmpModel>({ type: "set_model", provider, modelId }, preserveUnknownDelivery ? PROMPT_ACK_TIMEOUT_MS : undefined);
@@ -3244,10 +3266,9 @@ export class AgentSessionWrapper {
           }
           const result: unknown = await this.sendNativeMessageCommand(
             command as { type: string },
-            type === "predict_word" ? PREDICT_WORD_TIMEOUT_MS : preserveUnknownDelivery && type === "set_thinking_level" ? PROMPT_ACK_TIMEOUT_MS : undefined,
+            type === "predict_word" ? PREDICT_WORD_TIMEOUT_MS : undefined,
             correlationKey,
           );
-          if (type === "set_thinking_level") this.invalidateSessionLists();
           return result ?? null;
         }
         throw new Error(`Unsupported command: ${type}`);
@@ -3312,6 +3333,7 @@ export class AgentSessionWrapper {
       this.sessionFileSignalTimer = null;
     }
     this.unsubscribeFrames?.();
+    this.subagentStream.dispose();
     this.unsubscribeHostStatus?.();
     this.unsubscribeHostStatus = null;
     this.clearPendingUiRequests();
