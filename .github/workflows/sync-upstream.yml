@@ -25,7 +25,7 @@ jobs:
           ref: main
           fetch-depth: 0
           token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
-      - name: Merge ompweb and pin OMP main
+      - name: Merge ompweb and pin OMP release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -34,7 +34,8 @@ jobs:
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch https://github.com/ompweb-dev/ompweb.git main
           git -c core.hooksPath=/dev/null merge --no-edit FETCH_HEAD
-          omp_commit=$(gh api repos/can1357/oh-my-pi/commits/main --jq .sha)
+          omp_tag=$(gh api repos/can1357/oh-my-pi/releases/latest --jq .tag_name)
+          omp_commit=$(gh api "repos/can1357/oh-my-pi/commits/$omp_tag" --jq .sha)
           [[ "$omp_commit" =~ ^[0-9a-f]{40}$ ]]
           OMP_COMMIT="$omp_commit" node --input-type=module <<'NODE'
           import fs from 'node:fs';
@@ -43,6 +44,6 @@ jobs:
           NODE
           git add runner/omp-build.json
           if ! git diff --cached --quiet; then
-            git -c core.hooksPath=/dev/null commit -m 'chore: update omp main'
+            git -c core.hooksPath=/dev/null commit -m "chore: update omp $omp_tag"
           fi
           git push origin HEAD:main
