@@ -92,6 +92,7 @@ async function prepareOmpBuild(): Promise<void> {
 	}
 	// Windows workspace junctions must be created at their final path, not under omp.new.
 	run([process.execPath, "install", "--frozen-lockfile"], sourceDir);
+	run([process.execPath, "run", "gen:prompts"], sourceDir);
 	await installNativeAddon(sourceDir, { platform: process.platform, arch: process.arch });
 	const modules = path.join(runnerDir, "node_modules");
 	await fs.rm(modules, { recursive: true, force: true });
