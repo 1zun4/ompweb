@@ -28,6 +28,8 @@ import { RESUME_PROMPT } from "./hosts/host-resume";
 import { samePath } from "./paths";
 import { isRecord } from "./type-guards";
 import type { MessageOrigin } from "./message-origin";
+import { branchUpdateNote } from "./git-branches";
+import type { BranchUpdate } from "./git-types";
 import { isClientMessageId, readQueueSnapshot } from "./client-message-ids";
 import { createNotificationDetector, DIALOG_UI_METHODS, isNotificationAnswerable } from "./notification-events";
 import { publishNotification, publishNotificationDismiss, publishNotificationForgotten } from "./notification-hub";
@@ -2705,6 +2707,22 @@ export class AgentSessionWrapper {
       preparing?.setPreparing?.(false);
       this.reportInterest();
     }
+  }
+  async updateBranch(command: Record<string, unknown>): Promise<void> {
+    const message = command.message;
+    if (typeof message !== "string" || message.trimStart().startsWith("/") || this.isRunning()) return;
+    let update: BranchUpdate | null = null;
+    try {
+      if (!this.host.supportsWorkspaceOp("updateBranch")) return;
+      const result = await this.host.workspaceOps.updateBranch(this.cwd, { sessionId: this._sessionId, cwd: this.cwd });
+      if (result.ok) update = result.value.update;
+    } catch {
+      return;
+    }
+    if (!update) return;
+    const note = branchUpdateNote(update);
+    this.emit({ type: "notice", level: update.status === "updated" ? "info" : "warning", message: note, branchUpdate: update });
+    if (update.status !== "updated") command.message = `${message}\n\n${note}`;
   }
   /** Process-local admission only, not a native message id: overlapping writes make echo inference uncertain. */
   getMessageCommandGeneration(): number { return this.messageCommandGeneration; }

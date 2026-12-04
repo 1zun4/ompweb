@@ -25,6 +25,7 @@ import { resolveGithubRepo } from "../github-repo";
 import { repositoryKey } from "../git-clone";
 import { createGitEnvironment } from "../project-command-env";
 import { addWorktree, findCurrentWorktreePath, listWorktrees, removeWorktree, resolveProject, type WorktreeInfo } from "../worktree";
+import { listBranches, setBranchAutoUpdate, updateBranch } from "../git-branches";
 import { projectIdentityKey } from "../paths";
 import { invalidateSessionListCache } from "../session-reader";
 import { grantWorkspaceRoot, invalidateWorkspaceRoots } from "./workspace-roots";
@@ -81,7 +82,7 @@ async function worktreeMutation<T>(action: () => Promise<T>): Promise<T> {
     const codes: Array<[string, string]> = [
       ["Branch name is required", "branch_required"], ["Invalid branch name", "invalid_branch_name"],
       ["Directory already exists", "worktree_directory_exists"], ["Not a worktree", "not_a_worktree"],
-      ["Cannot remove the main worktree", "cannot_remove_main_worktree"],
+      ["Cannot remove the main worktree", "cannot_remove_main_worktree"], ["Branch not found", "branch_not_found"],
     ];
     const dirty = /contains modified or untracked files|is dirty/i.test(message);
     throw new HostOpError(dirty ? 409 : 400, dirty ? "worktree_dirty" : codes.find(([prefix]) => message.startsWith(prefix))?.[1] ?? "worktree_failed", message);
@@ -256,6 +257,16 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       invalidateSessionListCache(); invalidateWorkspaceRoots();
       return null;
     })),
+    gitBranches: (cwd, fetch) => result(() => worktreeMutation(async () => {
+      if (typeof fetch !== "boolean") throw invalid();
+      return listBranches(await authorizeWorkspaceDirectory(cwd), fetch);
+    })),
+    setBranchAutoUpdate: (cwd, branch, enabled) => result(() => worktreeMutation(async () => {
+      if (typeof branch !== "string" || typeof enabled !== "boolean") throw invalid();
+      await setBranchAutoUpdate(await authorizeWorkspaceDirectory(cwd), branch, enabled);
+      return null;
+    })),
+    updateBranch: (cwd, owner) => result(async () => ({ update: await updateBranch(await authorizeWorkspaceDirectory(cwd, owner)) })),
     watchFile: (id, epoch, input) => result(() => watches.watch(id, epoch, input)),
     unwatchFile: (id, epoch) => result(async () => { watches.unwatch(id, epoch); return null; }),
     inspectUploads: (directory, names, owner) => result(async () => {

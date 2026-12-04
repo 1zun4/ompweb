@@ -48,7 +48,7 @@ and you create branch `codex/worktree-help`, the worktree is created under:
 /Users/alex/Documents/Workspace/my-project-worktrees/codex-worktree-help
 ```
 
-If the branch already exists, ompweb adds a worktree for that branch. If it does not exist, ompweb creates the branch from the current `HEAD`.
+If the branch already exists locally, ompweb adds a worktree for that branch. If it exists only on `origin`, ompweb creates a local branch that tracks `origin/<branch>`. Otherwise ompweb creates the branch from the current `HEAD`.
 
 ## Removing a Worktree
 
