@@ -5,6 +5,7 @@
 import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { readBodyWithinLimit } from "../bounded-form-data";
+import { BRANCH_UPDATE_TIMEOUT_MS } from "../git-branches";
 import type { RpcTransport } from "../omp/rpc-transport";
 import type { ProjectRegistryEntry } from "../project-registry";
 import { isValidSessionId } from "../session-file-references-core";
@@ -1321,7 +1322,7 @@ function remoteWorkspaceOps(hostId: string): WorkspaceOps {
       if (link.socket && !link.workspaceOps?.has(op)) {
         throw new HostOpError(501, "workspace_unsupported", `Update or restart the ompweb host daemon on ${labelOf(hostId)} to use workspace files`);
       }
-      const result = await request(hostId, op, Object.fromEntries(params.map((name, i) => [name, args[i]])), op === "publishUpload" ? UPLOAD_ATTACH_TIMEOUT_MS : linkTimings.opTimeoutMs);
+      const result = await request(hostId, op, Object.fromEntries(params.map((name, i) => [name, args[i]])), op === "publishUpload" ? UPLOAD_ATTACH_TIMEOUT_MS : op === "updateBranch" ? BRANCH_UPDATE_TIMEOUT_MS : linkTimings.opTimeoutMs);
       if (!validWorkspaceResult(op, result)) throw new HostOpError(502, "host_bad_result", `${labelOf(hostId)} sent an invalid ${op} result`);
       return result;
     };

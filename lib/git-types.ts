@@ -51,7 +51,7 @@ export interface GitBranches {
 export interface BranchUpdate {
   branch: string;
   upstream: string;
-  status: "updated" | "conflict" | "dirty" | "fetch_failed" | "merge_failed";
+  status: "updated" | "conflict" | "dirty" | "fetch_failed" | "merge_failed" | "abort_failed";
   files: string[];
   detail: string;
 }

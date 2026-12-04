@@ -2711,13 +2711,14 @@ export class AgentSessionWrapper {
   async updateBranch(command: Record<string, unknown>): Promise<void> {
     const message = command.message;
     if (typeof message !== "string" || message.trimStart().startsWith("/") || this.isRunning()) return;
+    if (!this.host.supportsWorkspaceOp("updateBranch")) return;
     let update: BranchUpdate | null = null;
     try {
-      if (!this.host.supportsWorkspaceOp("updateBranch")) return;
       const result = await this.host.workspaceOps.updateBranch(this.cwd, { sessionId: this._sessionId, cwd: this.cwd });
       if (result.ok) update = result.value.update;
-    } catch {
-      return;
+    } catch (error) {
+      if (error instanceof HostOpError && error.status < 503) return;
+      throw error;
     }
     if (!update) return;
     const note = branchUpdateNote(update);

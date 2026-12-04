@@ -54,6 +54,7 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const newInputRef = useRef<HTMLInputElement>(null);
+  const latestLoad = useRef(0);
   const hostId = ctx?.error ? undefined : ctx?.hostId;
   const projectRoot = ctx?.error ? undefined : ctx?.projectRoot;
   const worktreesKey = ctx?.worktrees.map((wt) => `${wt.path}\n${wt.branch ?? ""}`).join("\n");
@@ -68,19 +69,24 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
 
   const loadBranches = useCallback(async (fetchOrigin: boolean, signal?: AbortSignal) => {
     if (!hostId || !projectRoot) return;
-    const res = fetchOrigin
-      ? await fetch("/api/git/branches", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: projectRoot, hostId }), signal })
-      : await fetch(`/api/git/branches?${new URLSearchParams({ cwd: projectRoot, hostId })}`, { signal });
-    const data = await res.json().catch(() => ({})) as Partial<GitBranches> & { error?: string; code?: string };
-    if (!res.ok || !data.branches) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
-    if (signal?.aborted) return;
-    setListing({ branches: data.branches, fetchError: data.fetchError ?? null });
-    if (data.fetchError) setError(data.fetchError);
+    const load = ++latestLoad.current;
+    try {
+      const res = fetchOrigin
+        ? await fetch("/api/git/branches", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: projectRoot, hostId }), signal })
+        : await fetch(`/api/git/branches?${new URLSearchParams({ cwd: projectRoot, hostId })}`, { signal });
+      const data = await res.json().catch(() => ({})) as Partial<GitBranches> & { error?: string; code?: string };
+      if (load !== latestLoad.current || (res.status === 501 && !fetchOrigin)) return;
+      if (!res.ok || !data.branches) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
+      setListing({ branches: data.branches, fetchError: data.fetchError ?? null });
+      if (data.fetchError) setError(data.fetchError);
+    } catch (e) {
+      if (load === latestLoad.current && !signal?.aborted) throw e;
+    }
   }, [hostId, projectRoot]);
 
   useEffect(() => {
     const controller = new AbortController();
-    loadBranches(false, controller.signal).catch(() => {});
+    loadBranches(false, controller.signal).catch((e) => setError(e instanceof Error ? e.message : String(e)));
     return () => controller.abort();
   }, [loadBranches, worktreesKey]);
 

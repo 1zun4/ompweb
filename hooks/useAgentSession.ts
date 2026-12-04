@@ -2968,7 +2968,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             type: noticeType,
             message,
           });
-          if (isQuotaLikeError(message)) {
+          if (!update && isQuotaLikeError(message)) {
             lastQuotaErrorRef.current = message;
             // Quota errors are actionable (wait 4h / upgrade) — show them as
             // an inline chat error on the live assistant bubble, plus a shelf

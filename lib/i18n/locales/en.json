@@ -31,6 +31,7 @@
   "agentSession.branchUpdate.dirty": "{branch}: not updated from {upstream}, uncommitted changes. The agent was told.",
   "agentSession.branchUpdate.fetch_failed": "{branch}: not updated, git fetch failed ({detail}). The agent was told.",
   "agentSession.branchUpdate.merge_failed": "{branch}: not updated, git merge failed ({detail}). The agent was told.",
+  "agentSession.branchUpdate.abort_failed": "{branch}: merging {upstream} failed and could not be undone ({detail}). The agent was told.",
   "agentSession.sendFailed": "Failed to send message: {detail}",
   "agentSession.invalidPoolTarget": "A pool target requires a creation ID, pool ID and project ID.",
   "agentSession.uploadOwnerUnavailable": "The session owner could not be determined. No file was uploaded.",
