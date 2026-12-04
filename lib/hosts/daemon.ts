@@ -323,10 +323,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       },
     });
     services.set(link.id, createWorkspaceService(uploads, (id, epoch, event) => link.queue({ type: "workspace_file", id, epoch, event }, "watch:" + id),
-      () => {
-        if (channels.spawnsInFlight > 0) throw new HostOpError(409, "session_starting", "A session is starting on this host. Try again in a moment.");
-        return channels.maintenanceSessions().map((session) => session.cwd);
-      }));
+      (action) => channels.holdStarts(action)));
     links.set(login.url, link);
     const maintenance = new DaemonMaintenance(login, {
       hello: () => ({ type: "hello", apiVersion: MAINTENANCE_API_VERSION, protocolVersion: LINK_PROTOCOL_VERSION,

@@ -71,6 +71,8 @@ export class ChannelTable {
   /** Exited channels whose open result is still queued for a paused member. */
   private readonly exitedHandoffs = new Map<string, Channel>();
   private spawningCount = 0;
+  private opening = 0;
+  private held: Promise<void> | null = null;
   private commandId = 0;
   private stopped = false;
   constructor(private readonly deps: ChannelDeps) {}
@@ -99,7 +101,23 @@ export class ChannelTable {
     return [...this.channels.values()].find(channel => (id !== null && channel.aliases.has(id)) || (file !== "" && channel.files.has(file)));
   }
 
+  async holdStarts<T>(action: (cwds: string[]) => Promise<T>): Promise<T> {
+    while (this.held) await this.held;
+    if (this.opening > 0 || this.spawningCount > 0) throw new HostOpError(409, "session_starting", "A session is starting on this host. Try again in a moment.");
+    const run = action([...this.channels.values()].map(channel => channel.cwd));
+    this.held = run.then(() => {}, () => {});
+    try { return await run; }
+    finally { this.held = null; }
+  }
+
   async open(link: DaemonLink, args: OpenChannelRequest): Promise<OpenChannelResult> {
+    while (this.held) await this.held;
+    this.opening++;
+    try { return await this.openChannel(link, args); }
+    finally { this.opening--; }
+  }
+
+  private async openChannel(link: DaemonLink, args: OpenChannelRequest): Promise<OpenChannelResult> {
     if (this.goneLinks.has(link.id)) throw new HostOpError(503, "host_link_closed", "The host link closed during open");
     if (!isRecord(args) || !(args.sessionId === null || typeof args.sessionId === "string" && isValidSessionId(args.sessionId)) || !isRecord(args.launch)
       || (args.replaceAdvisor !== undefined && typeof args.replaceAdvisor !== "boolean") || (args.preparing !== undefined && typeof args.preparing !== "boolean")
@@ -246,6 +264,7 @@ export class ChannelTable {
   /** A channel whose omp the daemon did not start (a TUI's runner on the host socket); resolves with its id once hello is read.
    * Refuses (409) a session that already has a channel: two omps must never write one session file. */
   async adopt(spawned: SpawnResult, launch: SpawnRequest, sessionId?: string): Promise<string> {
+    while (this.held) await this.held;
     const prepared = this.deps.prepareLaunch(launch);
     const identity = (prepared.sessionFile ? this.identity(prepared) : null) ?? (sessionId && isValidSessionId(sessionId) ? sessionId : null);
     const key = identity ?? (prepared.sessionFile || null);

@@ -1,5 +1,5 @@
 import { createHash } from "crypto";
-import { RequestBodyTooLargeError } from "./bounded-form-data";
+import { parseJsonWithinLimit, RequestBodyTooLargeError } from "./bounded-form-data";
 import { pooledWorkspaceForSession } from "./hosts/pool-starts";
 import { isValidSessionId } from "./session-file-references-core";
 import { isLinkUp, type Host } from "./hosts/host";
@@ -122,9 +122,13 @@ export function apiErrorResponse(error: unknown, status = 500): Response {
   return Response.json({ error: String(error) }, { status });
 }
 
-export function requestErrorResponse(error: unknown): Response {
-  if (error instanceof RequestBodyTooLargeError) return Response.json({ error: "Request body is too large", code: "request_too_large" }, { status: 413 });
-  if (error instanceof SyntaxError) return Response.json({ error: "Invalid JSON request body", code: "invalid_json" }, { status: 400 });
-  return apiErrorResponse(error);
+export async function requestJson(request: Request, maxBytes: number): Promise<{ body: unknown } | { response: Response }> {
+  try {
+    return { body: await parseJsonWithinLimit<unknown>(request, maxBytes) };
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) return { response: Response.json({ error: "Request body is too large", code: "request_too_large" }, { status: 413 }) };
+    if (error instanceof SyntaxError || error instanceof TypeError) return { response: Response.json({ error: "Invalid JSON request body", code: "invalid_json" }, { status: 400 }) };
+    throw error;
+  }
 }
 

@@ -184,7 +184,7 @@ export interface WorkspaceService {
   stop(): Promise<void>;
 }
 
-export function createWorkspaceService(uploads: StagedUploads, emit: (id: string, epoch: string, event: WorkspaceFileEvent) => void, liveCwds: () => string[] = () => []): WorkspaceService {
+export function createWorkspaceService(uploads: StagedUploads, emit: (id: string, epoch: string, event: WorkspaceFileEvent) => void, holdSessionStarts: <T>(action: (liveCwds: string[]) => Promise<T>) => Promise<T> = (action) => action([])): WorkspaceService {
   const reads = new WorkspaceReads();
   const clones = new WorkspaceClones();
   let epoch = 0;
@@ -276,23 +276,25 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
     cleanWorktrees: (cwd, keep, paths) => result(() => worktreeMutation(async () => {
       const directory = await authorizeWorkspaceDirectory(cwd);
       if (!isPathList(keep) || (paths !== null && !isPathList(paths))) throw invalid();
-      invalidateSessionListCache();
-      const inUse = [...keep, ...liveCwds(), ...new Set((await listAllSessions()).map((session) => session.cwd))];
-      const cleanup: WorktreeCleanup = { removed: [], kept: [] };
-      for (const tree of await listWorktrees(directory)) {
-        if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
-        try {
-          const root = new Set([tree.path]);
-          if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || inUse.some((used) => isPathWithinRoots(used, root))) continue;
-          if (paths) await removeWorktree(directory, tree.path);
-          cleanup.removed.push(tree);
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          cleanup.kept.push({ ...tree, dirty: DIRTY_WORKTREE.test(message), error: message.split("\n")[0].slice(0, 300) });
+      return holdSessionStarts(async (liveCwds) => {
+        invalidateSessionListCache();
+        const inUse = [...keep, ...liveCwds, ...new Set((await listAllSessions()).map((session) => session.cwd))];
+        const cleanup: WorktreeCleanup = { removed: [], kept: [] };
+        for (const tree of await listWorktrees(directory)) {
+          if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
+          try {
+            const root = new Set([tree.path]);
+            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || inUse.some((used) => isPathWithinRoots(used, root))) continue;
+            if (paths) await removeWorktree(directory, tree.path);
+            cleanup.removed.push(tree);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            cleanup.kept.push({ ...tree, dirty: DIRTY_WORKTREE.test(message), error: message.split("\n")[0].slice(0, 300) });
+          }
         }
-      }
-      if (paths && cleanup.removed.length) { invalidateSessionListCache(); invalidateWorkspaceRoots(); }
-      return cleanup;
+        if (paths && cleanup.removed.length) { invalidateSessionListCache(); invalidateWorkspaceRoots(); }
+        return cleanup;
+      });
     })),
     gitBranches: (cwd, fetch) => result(() => worktreeMutation(async () => {
       if (typeof fetch !== "boolean") throw invalid();
