@@ -1,7 +1,7 @@
 import type { FileIndexEntry } from "./file-fuzzy";
 import type { UploadConflictStrategy, UploadTargetInspection } from "./file-upload";
 import type { OpResult } from "./hosts/session-ops";
-import type { GitFileDiffResponse, GitStatusResponse } from "./git-types";
+import type { BranchUpdate, GitBranches, GitFileDiffResponse, GitStatusResponse } from "./git-types";
 import type { WorktreeInfo } from "./worktree";
 import type { BrowsableDirectory } from "./directory-browser";
 import type { CloneProgress } from "./git-clone";
@@ -56,6 +56,9 @@ export interface WorkspaceOps {
   listWorktrees(cwd: string): Promise<OpResult<WorkspaceWorktrees>>;
   addWorktree(cwd: string, branch: string): Promise<OpResult<{ path: string; branch: string }>>;
   removeWorktree(cwd: string, path: string, force: boolean): Promise<OpResult<null>>;
+  gitBranches(cwd: string, fetch: boolean): Promise<OpResult<GitBranches>>;
+  setBranchAutoUpdate(cwd: string, branch: string, enabled: boolean): Promise<OpResult<null>>;
+  updateBranch(cwd: string, owner?: WorkspaceOwner): Promise<OpResult<{ update: BranchUpdate | null }>>;
   browseDirectories(path: string | null): Promise<OpResult<WorkspaceDirectoryBrowse>>;
   defaultCwd(): Promise<OpResult<{ cwd: string }>>;
   startClone(id: string, parent: string, url: string): Promise<OpResult<{ id: string }>>;
@@ -82,6 +85,9 @@ export const WORKSPACE_OP_PARAMS: { readonly [K in keyof WorkspaceOps]: readonly
   listFilesInRoot: ["input", "root"],
   resolveLocalFile: ["id", "uri", "sessionFile"],
   gitOrigins: ["paths"],
+  gitBranches: ["cwd", "fetch"],
+  setBranchAutoUpdate: ["cwd", "branch", "enabled"],
+  updateBranch: ["cwd", "owner"],
 };
 
 export function isWorkspaceOp(value: string): value is keyof WorkspaceOps {

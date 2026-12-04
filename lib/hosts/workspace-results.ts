@@ -19,7 +19,7 @@ export function validWorkspaceResult(op: keyof WorkspaceOps, result: unknown): b
     && result.status >= 400 && result.status <= 599 && text(result.code) && text(result.error);
   if (result.ok !== true || !("value" in result)) return false;
   const value = result.value;
-  if (op === "closeFile" || op === "unwatchFile" || op === "removeWorktree") return value === null;
+  if (op === "closeFile" || op === "unwatchFile" || op === "removeWorktree" || op === "setBranchAutoUpdate") return value === null;
   if (op === "readFileChunk") return value instanceof Uint8Array && value.byteLength <= LINK_LIMITS.pieceBytes;
   if (!isRecord(value)) return false;
   switch (op) {
@@ -43,6 +43,13 @@ export function validWorkspaceResult(op: keyof WorkspaceOps, result: unknown): b
     case "listWorktrees": return text(value.projectRoot) && text(value.projectKey) && typeof value.isGit === "boolean" && typeof value.isTopLevel === "boolean"
       && (value.currentWorktreePath === null || text(value.currentWorktreePath)) && Array.isArray(value.worktrees) && value.worktrees.length <= 10000
       && value.worktrees.every((tree) => isRecord(tree) && text(tree.path) && (tree.branch === null || text(tree.branch)) && typeof tree.isMain === "boolean");
+    case "gitBranches": return (value.fetchError === null || text(value.fetchError)) && Array.isArray(value.branches) && value.branches.length <= 5000
+      && value.branches.every((branch) => isRecord(branch) && text(branch.name) && typeof branch.local === "boolean" && typeof branch.remote === "boolean"
+        && (branch.upstream === null || text(branch.upstream)) && count(branch.ahead) && count(branch.behind) && typeof branch.gone === "boolean"
+        && (branch.worktree === null || text(branch.worktree)) && (branch.dirty === null || typeof branch.dirty === "boolean") && typeof branch.autoUpdate === "boolean");
+    case "updateBranch": return value.update === null || isRecord(value.update) && text(value.update.branch) && text(value.update.upstream)
+      && ["updated", "conflict", "dirty", "fetch_failed", "merge_failed"].includes(value.update.status as string)
+      && Array.isArray(value.update.files) && value.update.files.length <= 200 && value.update.files.every(text) && text(value.update.detail);
     case "gitStatus": return typeof value.isGitRepository === "boolean" && (value.repositoryRoot === null || text(value.repositoryRoot))
       && Array.isArray(value.files) && value.files.every((file) => isRecord(file) && text(file.filePath) && gitStatus(file.status)
         && typeof file.code === "string" && /^[MADRUC]$/.test(file.code) && text(file.indexStatus) && text(file.worktreeStatus)
