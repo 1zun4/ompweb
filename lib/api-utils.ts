@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import { RequestBodyTooLargeError } from "./bounded-form-data";
 import { pooledWorkspaceForSession } from "./hosts/pool-starts";
 import { isValidSessionId } from "./session-file-references-core";
 import { isLinkUp, type Host } from "./hosts/host";
@@ -119,5 +120,11 @@ export function apiErrorResponse(error: unknown, status = 500): Response {
     );
   }
   return Response.json({ error: String(error) }, { status });
+}
+
+export function requestErrorResponse(error: unknown): Response {
+  if (error instanceof RequestBodyTooLargeError) return Response.json({ error: "Request body is too large", code: "request_too_large" }, { status: 413 });
+  if (error instanceof SyntaxError) return Response.json({ error: "Invalid JSON request body", code: "invalid_json" }, { status: 400 });
+  return apiErrorResponse(error);
 }
 

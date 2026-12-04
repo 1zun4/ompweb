@@ -57,7 +57,7 @@ export interface WorkspaceOps {
   listWorktrees(cwd: string): Promise<OpResult<WorkspaceWorktrees>>;
   addWorktree(cwd: string, branch: string): Promise<OpResult<{ path: string; branch: string }>>;
   removeWorktree(cwd: string, path: string, force: boolean): Promise<OpResult<null>>;
-  cleanWorktrees(cwd: string, keep: string[], dryRun: boolean): Promise<OpResult<WorktreeCleanup>>;
+  cleanWorktrees(cwd: string, keep: string[], paths: string[] | null): Promise<OpResult<WorktreeCleanup>>;
   gitBranches(cwd: string, fetch: boolean): Promise<OpResult<GitBranches>>;
   setBranchAutoUpdate(cwd: string, branch: string, enabled: boolean): Promise<OpResult<null>>;
   updateBranch(cwd: string, owner?: WorkspaceOwner): Promise<OpResult<{ update: BranchUpdate | null }>>;
@@ -90,7 +90,7 @@ export const WORKSPACE_OP_PARAMS: { readonly [K in keyof WorkspaceOps]: readonly
   gitBranches: ["cwd", "fetch"],
   setBranchAutoUpdate: ["cwd", "branch", "enabled"],
   updateBranch: ["cwd", "owner"],
-  cleanWorktrees: ["cwd", "keep", "dryRun"],
+  cleanWorktrees: ["cwd", "keep", "paths"],
 };
 
 export function isWorkspaceOp(value: string): value is keyof WorkspaceOps {

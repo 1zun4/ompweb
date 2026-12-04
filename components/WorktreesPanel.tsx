@@ -152,11 +152,11 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
     await loadBranches(false);
   });
 
-  const handleClean = (dryRun: boolean) => void run(async () => {
+  const handleClean = (confirmed: WorktreeCleanup["removed"] | null) => void run(async () => {
     setLeftover(null);
-    const { removed, kept } = await ctx.clean(dryRun);
+    const { removed, kept } = await ctx.clean(confirmed && confirmed.map((tree) => tree.path));
     const name = (tree: WorktreeCleanup["removed"][number]) => tree.branch ?? projectLabel(tree.path);
-    if (dryRun) {
+    if (!confirmed) {
       if (removed.length) setLeftover(removed);
       else toast.info(t("sessionSidebar.cleanUpNone"));
       return;
@@ -190,7 +190,7 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
           <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
         </SidebarIconButton>
         {!onSelected && (
-          <SidebarIconButton label={t("sessionSidebar.cleanUpWorktrees")} disabled={busy} onClick={() => handleClean(true)}>
+          <SidebarIconButton label={t("sessionSidebar.cleanUpWorktrees")} disabled={busy} onClick={() => handleClean(null)}>
             <BrushCleaning size={13} strokeWidth={2} aria-hidden="true" />
           </SidebarIconButton>
         )}
@@ -387,7 +387,7 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
         confirmLabel={t("sessionSidebar.cleanUpAction", { count: leftover?.length ?? 0 })}
         cancelLabel={t("sessionSidebar.cancel")}
         danger
-        onConfirm={() => handleClean(false)}
+        onConfirm={() => handleClean(leftover)}
       />
     </div>
   );

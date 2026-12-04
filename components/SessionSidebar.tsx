@@ -175,6 +175,8 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
   }, [hosts, pools]);
   const selectedWorkspaceRef = useRef("");
   selectedWorkspaceRef.current = hostProjectKey(selectedHostId, selectedCwd ?? "");
+  const selectedFoldedRef = useRef("");
+  selectedFoldedRef.current = foldedHostProjectKey(selectedHostId, selectedCwd ?? "");
   // Host group headers only exist once a remote host is linked.
   const showHostGroups = hostList.some((host) => host.id !== LOCAL_HOST_ID);
   // The server renders no groups; collapse state is read after mount.
@@ -1466,7 +1468,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     return "removed";
   }, [selectedProject, selectedHostId, worktreeStateByProject, selectedCwd, loadProjects, loadSessions, t]);
 
-  const handleCleanWorktrees = useCallback(async (dryRun: boolean): Promise<WorktreeCleanup> => {
+  const handleCleanWorktrees = useCallback(async (paths: string[] | null): Promise<WorktreeCleanup> => {
     const activeState = selectedProject ? worktreeStateByProject[hostProjectKey(selectedHostId, normalizeProjectKey(selectedProject))] : undefined;
     if (!activeState) return { removed: [], kept: [] };
     const root = activeState.projectRoot;
@@ -1475,17 +1477,19 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     const res = await fetch("/api/worktrees/cleanup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd: root, hostId, keep: selectedCwd ? [selectedCwd] : [], dryRun }),
+      body: JSON.stringify({ cwd: root, hostId, keep: selectedCwd ? [selectedCwd] : [], ...(paths ? { paths } : {}) }),
     });
     const data = await res.json().catch(() => ({})) as Partial<WorktreeCleanup> & { error?: string; code?: string };
     if (!res.ok || !data.removed || !data.kept) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
-    if (!dryRun && data.removed.length) {
+    if (paths && data.removed.length) {
       const gone = new Set(data.removed.map((tree) => comparableProjectPath(tree.path)));
       setWorktreeStateByProject((prev) => {
         const key = hostProjectKey(hostId, normalizeProjectKey(root));
         const existing = prev[key];
-        return existing ? { ...prev, [key]: { ...existing, worktrees: existing.worktrees.filter((w) => !gone.has(comparableProjectPath(w.path))) } } : prev;
+        return existing ? { ...prev, [key]: { ...existing, forCwd: gone.has(comparableProjectPath(existing.forCwd)) ? root : existing.forCwd,
+          worktrees: existing.worktrees.filter((w) => !gone.has(comparableProjectPath(w.path))) } } : prev;
       });
+      if (data.removed.some((tree) => foldedHostProjectKey(hostId, tree.path) === selectedFoldedRef.current)) setSelectedCwd(root);
       setWtRefreshKey((k) => k + 1);
       loadSessions(false);
       void loadProjects();

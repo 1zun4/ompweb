@@ -1,4 +1,4 @@
-import { apiErrorResponse, opErrorResponse, resolveWorkspaceHost } from "@/lib/api-utils";
+import { apiErrorResponse, opErrorResponse, requestErrorResponse, resolveWorkspaceHost } from "@/lib/api-utils";
 import { parseJsonWithinLimit } from "@/lib/bounded-form-data";
 import { isRecord } from "@/lib/type-guards";
 
@@ -22,7 +22,7 @@ export async function POST(request: Request) {
     if ("response" in resolved) return resolved.response;
     const result = await resolved.host.workspaceOps.gitBranches(body.cwd, true);
     return result.ok ? Response.json(result.value) : opErrorResponse(result);
-  } catch (error) { return apiErrorResponse(error); }
+  } catch (error) { return requestErrorResponse(error); }
 }
 
 export async function PATCH(request: Request) {
@@ -34,5 +34,5 @@ export async function PATCH(request: Request) {
     if ("response" in resolved) return resolved.response;
     const result = await resolved.host.workspaceOps.setBranchAutoUpdate(body.cwd, body.branch, body.autoUpdate);
     return result.ok ? Response.json({ success: true }) : opErrorResponse(result);
-  } catch (error) { return apiErrorResponse(error); }
+  } catch (error) { return requestErrorResponse(error); }
 }

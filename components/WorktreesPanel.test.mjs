@@ -98,9 +98,9 @@ test("cleanup lists the leftover worktrees, removes them on confirmation and nam
   const feat = { path: "/repo-worktrees/feat", branch: "feat", isMain: false };
   const old = { path: "/repo-worktrees/old", branch: "old", isMain: false };
   const runs = [];
-  const { view } = setup(() => Response.json(listing()), async (dryRun) => {
-    runs.push(dryRun);
-    return dryRun ? { removed: [feat, old], kept: [] } : { removed: [feat], kept: [{ ...old, dirty: true, error: "contains modified or untracked files" }, { ...feat, branch: null, dirty: false, error: "fatal: locked" }] };
+  const { view } = setup(() => Response.json(listing()), async (paths) => {
+    runs.push(paths);
+    return !paths ? { removed: [feat, old], kept: [] } : { removed: [feat], kept: [{ ...old, dirty: true, error: "contains modified or untracked files" }, { ...feat, branch: null, dirty: false, error: "fatal: locked" }] };
   });
   await waitFor(() => view.getByText("origin/remote-only"));
   fireEvent.click(view.getByRole("button", { name: "Clean up worktrees whose sessions are gone" }));
@@ -108,7 +108,7 @@ test("cleanup lists the leftover worktrees, removes them on confirmation and nam
   assert.match(dialog.textContent, /deleted or archived[\s\S]*feat\nold/);
   fireEvent.click(view.getByRole("button", { name: "Remove 2" }));
   await waitFor(() => assert.equal(view.getByRole("alert").textContent, "Kept: old (Uncommitted changes), feat (fatal: locked)"));
-  assert.deepEqual(runs, [true, false]);
+  assert.deepEqual(runs, [null, [feat.path, old.path]]);
   assert.equal(view.queryByRole("dialog"), null);
 });
 
