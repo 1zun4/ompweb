@@ -4,7 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { authorizeFileAccess } from "../file-authorization";
-import { existingPathWithinRootsChecker, isAbsoluteFileRequestPath, isExistingFilePathAllowed, isFilePathAllowed } from "../file-access";
+import { existingPathWithinRootsChecker, isAbsoluteFileRequestPath, isExistingFilePathAllowed, isFilePathAllowed, isPathWithinRoots } from "../file-access";
 import { resolveDirentIsDirectory } from "../file-dirent";
 import { indexWorkspaceFiles } from "../file-index";
 import { inspectUploadTargets, validateUploadFileNames } from "../file-upload";
@@ -14,7 +14,7 @@ import { documentPreviewKind, getAudioMime, getDocumentMime, getFileLanguage, ge
 import { MAX_INLINE_BASH_OUTPUT_BYTES, openRegularFileNoFollow, readUtf8FileWithinLimit, resolveBashOutputPath } from "../bash-output";
 import { isBashOutputPathReferencedBySession } from "../session-file-references";
 import { isRecord } from "../type-guards";
-import type { GitOrigin, WorkspaceFileEvent, WorkspaceFileInfo, WorkspaceFileRequest, WorkspaceOps } from "../workspace-types";
+import type { GitOrigin, WorkspaceFileEvent, WorkspaceFileInfo, WorkspaceFileRequest, WorkspaceOps, WorktreeCleanup } from "../workspace-types";
 import { HostOpError } from "./link-protocol";
 import type { OpResult } from "./session-ops";
 import { authorizeWorkspaceDirectory, getWorkspaceRoots } from "./workspace-roots";
@@ -27,7 +27,10 @@ import { createGitEnvironment } from "../project-command-env";
 import { addWorktree, findCurrentWorktreePath, listWorktrees, removeWorktree, resolveProject, type WorktreeInfo } from "../worktree";
 import { listBranches, setBranchAutoUpdate, updateBranch } from "../git-branches";
 import { projectIdentityKey } from "../paths";
-import { invalidateSessionListCache } from "../session-reader";
+import { invalidateSessionListCache, listAllSessions } from "../session-reader";
+import { getSessionDirNameForCwd, getSessionsDir } from "../omp/paths";
+import { listArchivedSessions } from "../omp/archive";
+import { sessionCwds } from "./session-cwds";
 import { grantWorkspaceRoot, invalidateWorkspaceRoots } from "./workspace-roots";
 import { getBrowseStartDirectory, getParentDirectory, listDirectories, listWindowsDrives, resolveDirectory, shouldShowWindowsDrivePicker } from "../directory-browser";
 import { WorkspaceClones } from "./workspace-clone";
@@ -74,6 +77,26 @@ async function gitOrigin(requested: string): Promise<Omit<GitOrigin, "path">> {
   }
 }
 
+const DIRTY_WORKTREE = /contains modified or untracked files|is dirty/i;
+
+function isPathList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 10000 && value.every((entry) => typeof entry === "string");
+}
+
+function holdsTranscripts(cwd: string): boolean {
+  const root = getSessionsDir();
+  let entries: string[];
+  try { entries = fs.readdirSync(root); }
+  catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") return false;
+    throw error;
+  }
+  const own = getSessionDirNameForCwd(cwd);
+  const prefix = `${own.startsWith("--") && own.endsWith("--") ? own.slice(0, -2) : own}-`;
+  return entries.some((entry) => (entry === own || entry.startsWith(prefix))
+    && fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
+}
+
 async function worktreeMutation<T>(action: () => Promise<T>): Promise<T> {
   try { return await action(); }
   catch (error) {
@@ -84,7 +107,7 @@ async function worktreeMutation<T>(action: () => Promise<T>): Promise<T> {
       ["Directory already exists", "worktree_directory_exists"], ["Not a worktree", "not_a_worktree"],
       ["Cannot remove the main worktree", "cannot_remove_main_worktree"], ["Branch not found", "branch_not_found"],
     ];
-    const dirty = /contains modified or untracked files|is dirty/i.test(message);
+    const dirty = DIRTY_WORKTREE.test(message);
     throw new HostOpError(dirty ? 409 : 400, dirty ? "worktree_dirty" : codes.find(([prefix]) => message.startsWith(prefix))?.[1] ?? "worktree_failed", message);
   }
 }
@@ -168,7 +191,7 @@ export interface WorkspaceService {
   stop(): Promise<void>;
 }
 
-export function createWorkspaceService(uploads: StagedUploads, emit: (id: string, epoch: string, event: WorkspaceFileEvent) => void): WorkspaceService {
+export function createWorkspaceService(uploads: StagedUploads, emit: (id: string, epoch: string, event: WorkspaceFileEvent) => void, holdSessionStarts: <T>(action: (liveCwds: () => string[]) => Promise<T>) => Promise<T> = (action) => action(() => [])): WorkspaceService {
   const reads = new WorkspaceReads();
   const clones = new WorkspaceClones();
   let epoch = 0;
@@ -256,6 +279,33 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       await removeWorktree(directory, selected.path, force);
       invalidateSessionListCache(); invalidateWorkspaceRoots();
       return null;
+    })),
+    cleanWorktrees: (cwd, keep, paths) => result(() => worktreeMutation(async () => {
+      const directory = await authorizeWorkspaceDirectory(cwd);
+      if (!isPathList(keep) || (paths !== null && !isPathList(paths))) throw invalid();
+      invalidateSessionListCache();
+      const inUse = [...keep, ...new Set((await listAllSessions()).map((session) => session.cwd))];
+      const ran = [...sessionCwds(), ...(await listArchivedSessions()).map((archive) => ({ cwd: archive.cwd, at: archive.created.getTime() }))];
+      return holdSessionStarts(async (liveCwds) => {
+        const cleanup: WorktreeCleanup = { removed: [], kept: [] };
+        for (const tree of await listWorktrees(directory)) {
+          if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
+          try {
+            const root = new Set([tree.path]);
+            const unused = () => ![...inUse, ...liveCwds()].some((used) => isPathWithinRoots(used, root));
+            const stat = fs.lstatSync(tree.path);
+            const sessionRan = ran.some((entry) => entry.at >= stat.birthtimeMs && isPathWithinRoots(entry.cwd, root));
+            if (stat.isSymbolicLink() || !sessionRan || holdsTranscripts(tree.path) || !unused()) continue;
+            if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
+            cleanup.removed.push(tree);
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            cleanup.kept.push({ ...tree, dirty: DIRTY_WORKTREE.test(message), error: message.split("\n")[0].slice(0, 300) });
+          }
+        }
+        if (paths && cleanup.removed.length) { invalidateSessionListCache(); invalidateWorkspaceRoots(); }
+        return cleanup;
+      });
     })),
     gitBranches: (cwd, fetch) => result(() => worktreeMutation(async () => {
       if (typeof fetch !== "boolean") throw invalid();

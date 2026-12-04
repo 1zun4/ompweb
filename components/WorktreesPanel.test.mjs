@@ -16,7 +16,7 @@ const listing = () => ({ fetchError: null, branches: [
   branch("local-only", { remote: false, upstream: null }),
 ] });
 
-function setup(branches) {
+function setup(branches, clean) {
   const calls = [];
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input), "http://localhost");
@@ -31,8 +31,9 @@ function setup(branches) {
     select: (path) => picked.push(["select", path]),
     create: async (name) => { picked.push(["create", name]); },
     remove: async () => "removed",
+    clean,
   };
-  const view = render(React.createElement(WorktreesPanel, { ctx, onSelected: () => picked.push(["closed"]) }));
+  const view = render(React.createElement(WorktreesPanel, clean ? { ctx } : { ctx, onSelected: () => picked.push(["closed"]) }));
   return { view, calls, picked };
 }
 
@@ -75,4 +76,44 @@ test("a host that cannot list branches still offers its worktrees", async () => 
   assert.deepEqual([...view.container.querySelectorAll(".picker-row")].map((row) => row.textContent), ["No worktreemain", "feat"]);
   assert.equal(view.queryByRole("button", { name: "Keep updated with origin before each run" }), null);
   assert.equal(view.queryByRole("alert"), null);
+});
+
+test("a failed branch load is shown, and an older answer never replaces a newer one", async () => {
+  const failed = setup(() => Response.json({ error: "The host is offline", code: "host_offline" }, { status: 503 }));
+  await waitFor(() => assert.ok(failed.view.getByRole("alert").textContent));
+  cleanup();
+
+  let answerFirst;
+  const first = new Promise((resolve) => { answerFirst = resolve; });
+  let loads = 0;
+  const { view } = setup(() => (loads++ === 0 ? first : Response.json({ fetchError: null, branches: [...listing().branches, branch("newer")] })));
+  fireEvent.click(view.getByRole("button", { name: "Fetch origin" }));
+  await waitFor(() => view.getByText("newer"));
+  answerFirst(Response.json(listing()));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(view.getByText("newer"));
+});
+
+test("cleanup lists the leftover worktrees, removes them on confirmation and names the ones it kept", async () => {
+  const feat = { path: "/repo-worktrees/feat", branch: "feat", isMain: false };
+  const old = { path: "/repo-worktrees/old", branch: "old", isMain: false };
+  const runs = [];
+  const { view } = setup(() => Response.json(listing()), async (paths) => {
+    runs.push(paths);
+    return !paths ? { removed: [feat, old], kept: [{ ...feat, branch: "locked", dirty: false, error: "fatal: locked" }] } : { removed: [feat], kept: [{ ...old, dirty: true, error: "contains modified or untracked files" }] };
+  });
+  await waitFor(() => view.getByText("origin/remote-only"));
+  fireEvent.click(view.getByRole("button", { name: "Clean up worktrees whose sessions are gone" }));
+  const dialog = await waitFor(() => view.getByRole("dialog"));
+  assert.match(dialog.textContent, /deleted or archived[\s\S]*feat\nold\n\nKept: locked \(fatal: locked\)/);
+  fireEvent.click(view.getByRole("button", { name: "Remove 2" }));
+  await waitFor(() => assert.equal(view.getByRole("alert").textContent, "Kept: locked (fatal: locked), old (Uncommitted changes)"));
+  assert.deepEqual(runs, [null, [feat.path, old.path]]);
+  assert.equal(view.queryByRole("dialog"), null);
+});
+
+test("the picker popover offers no cleanup", async () => {
+  const { view } = setup(() => Response.json(listing()));
+  await waitFor(() => view.getByText("origin/remote-only"));
+  assert.equal(view.queryByRole("button", { name: "Clean up worktrees whose sessions are gone" }), null);
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { SpawnRequest, SpawnResult } from "./host";
 import type { RpcTransport } from "../omp/rpc-transport";
 import { readSessionHeaderSync } from "../omp/session-files";
@@ -47,6 +48,7 @@ type ChannelDeps = {
   runningChanged?(): void;
   sessionsChanged?(): void;
   channelsChanged?(ch: string): void;
+  started?(cwd: string): void;
 };
 const collision = () => new HostOpError(409, "session_running_elsewhere", "This session is already running on another link");
 const invalid = (message = "Invalid channel request") => new HostOpError(400, "invalid_request", message);
@@ -73,6 +75,9 @@ export class ChannelTable {
   /** Session ids reserved by an in-flight move on this host, until unpack/retirement/discard or link drop. */
   private readonly moving = new Map<string, { transfer: string; linkId: string; timer: NodeJS.Timeout }>();
   private spawningCount = 0;
+  private opening = 0;
+  private held: Promise<void> | null = null;
+  private readonly adopting = new Set<{ cwd: string }>();
   private commandId = 0;
   private stopped = false;
   constructor(private readonly deps: ChannelDeps) {}
@@ -101,7 +106,23 @@ export class ChannelTable {
     return [...this.channels.values()].find(channel => (id !== null && channel.aliases.has(id)) || (file !== "" && channel.files.has(file)));
   }
 
+  async holdStarts<T>(action: (liveCwds: () => string[]) => Promise<T>): Promise<T> {
+    while (this.held) await this.held;
+    if (this.opening > 0 || this.spawningCount > 0) throw new HostOpError(409, "session_starting", "A session is starting on this host. Try again in a moment.");
+    const run = action(() => [...[...this.channels.values()].map(channel => channel.cwd), ...[...this.adopting].map(pending => pending.cwd)]);
+    this.held = run.then(() => {}, () => {});
+    try { return await run; }
+    finally { this.held = null; }
+  }
+
   async open(link: DaemonLink, args: OpenChannelRequest): Promise<OpenChannelResult> {
+    while (this.held) await this.held;
+    this.opening++;
+    try { return await this.openChannel(link, args); }
+    finally { this.opening--; }
+  }
+
+  private async openChannel(link: DaemonLink, args: OpenChannelRequest): Promise<OpenChannelResult> {
     if (this.goneLinks.has(link.id)) throw new HostOpError(503, "host_link_closed", "The host link closed during open");
     if (!isRecord(args) || !(args.sessionId === null || typeof args.sessionId === "string" && isValidSessionId(args.sessionId)) || !isRecord(args.launch)
       || (args.replaceAdvisor !== undefined && typeof args.replaceAdvisor !== "boolean") || (args.preparing !== undefined && typeof args.preparing !== "boolean")
@@ -254,15 +275,24 @@ export class ChannelTable {
   /** A channel whose omp the daemon did not start (a TUI's runner on the host socket); resolves with its id once hello is read.
    * Refuses (409) a session that already has a channel: two omps must never write one session file. */
   async adopt(spawned: SpawnResult, launch: SpawnRequest, sessionId?: string): Promise<string> {
-    const prepared = this.deps.prepareLaunch(launch);
-    const identity = (prepared.sessionFile ? this.identity(prepared) : null) ?? (sessionId && isValidSessionId(sessionId) ? sessionId : null);
-    const key = identity ?? (prepared.sessionFile || null);
-    if (identity !== null && this.moving.has(identity)) throw new HostOpError(409, "session_busy", "This session is currently being moved");
-    if (this.find(identity, prepared.sessionFile) || (key !== null && this.spawning.has(key))) throw collision();
-    const channel = await this.create(prepared, identity, undefined, spawned);
-    channel.opened = true;
-    this.deps.channelsChanged?.(channel.ch);
-    return channel.ch;
+    const pending = { cwd: spawned.cwd };
+    this.adopting.add(pending);
+    try {
+      let waited = false;
+      while (this.held) { waited = true; await this.held; }
+      if (waited && !existsSync(spawned.cwd)) throw new HostOpError(409, "cwd_removed", "The runner's working directory was removed while it connected");
+      const prepared = this.deps.prepareLaunch(launch);
+      const identity = (prepared.sessionFile ? this.identity(prepared) : null) ?? (sessionId && isValidSessionId(sessionId) ? sessionId : null);
+      const key = identity ?? (prepared.sessionFile || null);
+      if (identity !== null && this.moving.has(identity)) throw new HostOpError(409, "session_busy", "This session is currently being moved");
+      if (this.find(identity, prepared.sessionFile) || (key !== null && this.spawning.has(key))) throw collision();
+      const channel = await this.create(prepared, identity, undefined, spawned);
+      channel.opened = true;
+      this.deps.channelsChanged?.(channel.ch);
+      return channel.ch;
+    } finally {
+      this.adopting.delete(pending);
+    }
   }
 
   private async create(launch: SpawnRequest, identity: string | null, preparingLinkId?: string, adopted?: SpawnResult): Promise<Channel> {
@@ -279,6 +309,7 @@ export class ChannelTable {
         commands: new Map(), internal: new Map(), ready, noteReady, readyTimer,
         startup: Promise.resolve(), exited: false, opened: false, fullFallback: false, adopted: adopted !== undefined };
       this.channels.set(ch, channel);
+      this.deps.started?.(channel.cwd);
       channel.lifecycle = new ChannelLifecycle({ stop: reason => { if (channel.adopted) return; this.deps.log(`channel ${ch}: stopping (${reason})`); this.stopChannel(channel, reason); }, onRunning: () => this.deps.runningChanged?.() });
       if (preparingLinkId) channel.lifecycle.setPreparing(preparingLinkId, true);
       channel.shared = new SharedRequests({ members: () => [...channel.members.keys()], isUp: id => channel.members.get(id)?.link.isUp() ?? false,

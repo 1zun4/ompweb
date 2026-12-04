@@ -89,6 +89,7 @@ import * as webAuthSession from "@/app/api/web-auth/session/route";
 import * as webSettings from "@/app/api/web-settings/route";
 import * as windowsService from "@/app/api/windows-service/route";
 import * as worktrees from "@/app/api/worktrees/route";
+import * as worktreesCleanup from "@/app/api/worktrees/cleanup/route";
 import type { BrowserLinkData } from "@/lib/browser-link";
 import type { LinkSocketData } from "@/lib/hosts/hub";
 import type { MaintenanceSocketData } from "@/lib/hosts/maintenance-hub";
@@ -200,6 +201,7 @@ export const ROUTE_MODULES: Record<string, RouteModule> = {
   "web-settings": webSettings,
   "windows-service": windowsService,
   "worktrees": worktrees,
+  "worktrees/cleanup": worktreesCleanup,
 };
 
 const METHODS: Method[] = ["GET", "POST", "PUT", "PATCH", "DELETE"];

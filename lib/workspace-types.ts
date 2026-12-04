@@ -6,6 +6,7 @@ import type { WorktreeInfo } from "./worktree";
 import type { BrowsableDirectory } from "./directory-browser";
 import type { CloneProgress } from "./git-clone";
 
+export interface WorktreeCleanup { removed: WorktreeInfo[]; kept: Array<WorktreeInfo & { dirty: boolean; error: string }> }
 export interface WorkspaceFileSource { hostId: string; cwd: string | null; sessionId: string | null }
 /** Main derives this hint from a live wrapper or durable creation journal, never browser cwd. */
 export interface WorkspaceOwner { sessionId: string; cwd: string }
@@ -56,6 +57,7 @@ export interface WorkspaceOps {
   listWorktrees(cwd: string): Promise<OpResult<WorkspaceWorktrees>>;
   addWorktree(cwd: string, branch: string): Promise<OpResult<{ path: string; branch: string }>>;
   removeWorktree(cwd: string, path: string, force: boolean): Promise<OpResult<null>>;
+  cleanWorktrees(cwd: string, keep: string[], paths: string[] | null): Promise<OpResult<WorktreeCleanup>>;
   gitBranches(cwd: string, fetch: boolean): Promise<OpResult<GitBranches>>;
   setBranchAutoUpdate(cwd: string, branch: string, enabled: boolean): Promise<OpResult<null>>;
   updateBranch(cwd: string, owner?: WorkspaceOwner): Promise<OpResult<{ update: BranchUpdate | null }>>;
@@ -88,6 +90,7 @@ export const WORKSPACE_OP_PARAMS: { readonly [K in keyof WorkspaceOps]: readonly
   gitBranches: ["cwd", "fetch"],
   setBranchAutoUpdate: ["cwd", "branch", "enabled"],
   updateBranch: ["cwd", "owner"],
+  cleanWorktrees: ["cwd", "keep", "paths"],
 };
 
 export function isWorkspaceOp(value: string): value is keyof WorkspaceOps {
