@@ -82,12 +82,17 @@ function isPathList(value: unknown): value is string[] {
 }
 
 function sessionsAreGone(cwd: string): boolean {
-  try {
-    return !fs.readdirSync(path.join(getSessionsDir(), getSessionDirNameForCwd(cwd))).some((name) => name.endsWith(".jsonl"));
-  } catch (error) {
+  const root = getSessionsDir();
+  const name = getSessionDirNameForCwd(cwd);
+  const prefix = `${name.startsWith("--") && name.endsWith("--") ? name.slice(0, -2) : name}-`;
+  let entries: string[];
+  try { entries = fs.readdirSync(root); }
+  catch (error) {
     if (isRecord(error) && error.code === "ENOENT") return false;
     throw error;
   }
+  return entries.includes(name) && !entries.some((entry) => (entry === name || entry.startsWith(prefix))
+    && fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
 }
 
 async function worktreeMutation<T>(action: () => Promise<T>): Promise<T> {
