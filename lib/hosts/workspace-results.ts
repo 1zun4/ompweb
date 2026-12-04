@@ -48,7 +48,7 @@ export function validWorkspaceResult(op: keyof WorkspaceOps, result: unknown): b
         && (branch.upstream === null || text(branch.upstream)) && count(branch.ahead) && count(branch.behind) && typeof branch.gone === "boolean"
         && (branch.worktree === null || text(branch.worktree)) && (branch.dirty === null || typeof branch.dirty === "boolean") && typeof branch.autoUpdate === "boolean");
     case "updateBranch": return value.update === null || isRecord(value.update) && text(value.update.branch) && text(value.update.upstream)
-      && ["updated", "conflict", "dirty", "fetch_failed", "merge_failed"].includes(value.update.status as string)
+      && ["updated", "conflict", "dirty", "fetch_failed", "merge_failed", "abort_failed"].includes(value.update.status as string)
       && Array.isArray(value.update.files) && value.update.files.length <= 200 && value.update.files.every(text) && text(value.update.detail);
     case "gitStatus": return typeof value.isGitRepository === "boolean" && (value.repositoryRoot === null || text(value.repositoryRoot))
       && Array.isArray(value.files) && value.files.every((file) => isRecord(file) && text(file.filePath) && gitStatus(file.status)

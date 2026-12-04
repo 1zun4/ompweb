@@ -31,6 +31,7 @@
   "agentSession.branchUpdate.dirty": "{branch}：未从 {upstream} 更新，有未提交的更改。已告知智能体。",
   "agentSession.branchUpdate.fetch_failed": "{branch}：未更新，git fetch 失败（{detail}）。已告知智能体。",
   "agentSession.branchUpdate.merge_failed": "{branch}：未更新，git merge 失败（{detail}）。已告知智能体。",
+  "agentSession.branchUpdate.abort_failed": "{branch}：合并 {upstream} 失败且无法撤销（{detail}）。已告知智能体。",
   "agentSession.sendFailed": "发送消息失败：{detail}",
   "agentSession.invalidPoolTarget": "池目标需要创建 ID、池 ID 和项目 ID。",
   "agentSession.uploadOwnerUnavailable": "无法确定会话的所属主机。未上传任何文件。",

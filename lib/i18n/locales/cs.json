@@ -30,6 +30,7 @@
   "agentSession.branchUpdate.dirty": "{branch}: neaktualizováno z {upstream}, nepotvrzené změny. Agent o tom ví.",
   "agentSession.branchUpdate.fetch_failed": "{branch}: neaktualizováno, git fetch selhal ({detail}). Agent o tom ví.",
   "agentSession.branchUpdate.merge_failed": "{branch}: neaktualizováno, git merge selhal ({detail}). Agent o tom ví.",
+  "agentSession.branchUpdate.abort_failed": "{branch}: sloučení {upstream} selhalo a nešlo vrátit zpět ({detail}). Agent o tom ví.",
   "agentSession.sendFailed": "Odeslání zprávy se nezdařilo: {detail}",
   "agentSession.invalidPoolTarget": "Cíl fondu vyžaduje ID vytvoření, ID fondu a ID projektu.",
   "agentSession.uploadOwnerUnavailable": "Vlastníka relace se nepodařilo určit. Žádný soubor nebyl nahrán.",

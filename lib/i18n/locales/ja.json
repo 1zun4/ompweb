@@ -31,6 +31,7 @@
   "agentSession.branchUpdate.dirty": "{branch}: {upstream} から未更新 (未コミットの変更)。エージェントに伝えました。",
   "agentSession.branchUpdate.fetch_failed": "{branch}: 未更新、git fetch に失敗 ({detail})。エージェントに伝えました。",
   "agentSession.branchUpdate.merge_failed": "{branch}: 未更新、git merge に失敗 ({detail})。エージェントに伝えました。",
+  "agentSession.branchUpdate.abort_failed": "{branch}: {upstream} のマージに失敗し、取り消せませんでした ({detail})。エージェントに伝えました。",
   "agentSession.sendFailed": "メッセージの送信に失敗しました: {detail}",
   "agentSession.invalidPoolTarget": "プールの指定には作成ID、プールID、プロジェクトIDが必要です。",
   "agentSession.uploadOwnerUnavailable": "セッションの所有ホストを特定できませんでした。ファイルはアップロードされていません。",
