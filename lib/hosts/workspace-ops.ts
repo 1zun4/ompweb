@@ -276,9 +276,9 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
     cleanWorktrees: (cwd, keep, paths) => result(() => worktreeMutation(async () => {
       const directory = await authorizeWorkspaceDirectory(cwd);
       if (!isPathList(keep) || (paths !== null && !isPathList(paths))) throw invalid();
+      invalidateSessionListCache();
+      const inUse = [...keep, ...new Set((await listAllSessions()).map((session) => session.cwd))];
       return holdSessionStarts(async (liveCwds) => {
-        invalidateSessionListCache();
-        const inUse = [...keep, ...new Set((await listAllSessions()).map((session) => session.cwd))];
         const cleanup: WorktreeCleanup = { removed: [], kept: [] };
         for (const tree of await listWorktrees(directory)) {
           if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
