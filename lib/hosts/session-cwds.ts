@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isPathWithinRoots } from "../file-access";
 import { getAgentDir } from "../omp/paths";
 import { isRecord } from "../type-guards";
 
@@ -31,11 +30,5 @@ function write(entries: SessionCwd[]): void {
 }
 
 export function recordSessionCwd(cwd: string, at = Date.now()): void {
-  write([...sessionCwds().filter((entry) => entry.cwd !== cwd), { cwd, at }]);
-}
-
-export function forgetSessionCwds(root: string): void {
-  const entries = sessionCwds();
-  const kept = entries.filter((entry) => !isPathWithinRoots(entry.cwd, new Set([root])));
-  if (kept.length !== entries.length) write(kept);
+  write([...sessionCwds().filter((entry) => entry.cwd !== cwd && existsSync(entry.cwd)), { cwd, at }]);
 }

@@ -30,7 +30,7 @@ import { projectIdentityKey } from "../paths";
 import { invalidateSessionListCache, listAllSessions } from "../session-reader";
 import { getSessionDirNameForCwd, getSessionsDir } from "../omp/paths";
 import { listArchivedSessions } from "../omp/archive";
-import { forgetSessionCwds, sessionCwds } from "./session-cwds";
+import { sessionCwds } from "./session-cwds";
 import { grantWorkspaceRoot, invalidateWorkspaceRoots } from "./workspace-roots";
 import { getBrowseStartDirectory, getParentDirectory, listDirectories, listWindowsDrives, resolveDirectory, shouldShowWindowsDrivePicker } from "../directory-browser";
 import { WorkspaceClones } from "./workspace-clone";
@@ -297,7 +297,6 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
             const sessionRan = ran.some((entry) => entry.at >= stat.birthtimeMs && isPathWithinRoots(entry.cwd, root));
             if (stat.isSymbolicLink() || !sessionRan || holdsTranscripts(tree.path) || !unused()) continue;
             if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
-            if (paths) forgetSessionCwds(tree.path);
             cleanup.removed.push(tree);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
