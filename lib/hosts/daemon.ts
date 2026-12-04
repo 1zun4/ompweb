@@ -18,6 +18,7 @@ import { credentialsEnv, serverFetch, startBrokerForwarder } from "./daemon-brok
 import { createClusterConfig } from "./daemon-cluster-config";
 import { runOmpCli } from "../omp/plugins-cli";
 import { HostResumeTracker, type HostResumeEntry } from "./host-resume";
+import { recordSessionCwd } from "./session-cwds";
 import { CONFIG_VERSION_RE, CREATION_ID_RE, encodeLine, HostOpError, isHostOp, LINK_LIMITS, LINK_PROTOCOL_VERSION, SESSION_OP_PARAMS, type DownMessage, type OpenChannelRequest, type UnknownMessage } from "./link-protocol";
 import { localHost, resolveSpawnCwdResult } from "./local-host";
 import { listenHostSocket, type HostSocket } from "./omp-socket";
@@ -184,6 +185,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     runningChanged: () => { try { resume.recordRunning(channels.running()); } catch (error) { log("could not save interrupted sessions: " + reason(error)); } },
     sessionsChanged,
     channelsChanged,
+    started: (cwd) => { try { recordSessionCwd(cwd); } catch (error) { log("could not record a session's working directory: " + reason(error)); } },
   });
   const hostSocket: Promise<HostSocket | undefined> = options.hostSocket === undefined ? Promise.resolve(undefined) : listenHostSocket(options.hostSocket, {
     adopt: async (spawned, launch, sessionId) => {

@@ -29,6 +29,8 @@ import { listBranches, setBranchAutoUpdate, updateBranch } from "../git-branches
 import { projectIdentityKey } from "../paths";
 import { invalidateSessionListCache, listAllSessions } from "../session-reader";
 import { getSessionDirNameForCwd, getSessionsDir } from "../omp/paths";
+import { listArchivedSessions } from "../omp/archive";
+import { forgetSessionCwds, sessionCwds } from "./session-cwds";
 import { grantWorkspaceRoot, invalidateWorkspaceRoots } from "./workspace-roots";
 import { getBrowseStartDirectory, getParentDirectory, listDirectories, listWindowsDrives, resolveDirectory, shouldShowWindowsDrivePicker } from "../directory-browser";
 import { WorkspaceClones } from "./workspace-clone";
@@ -81,7 +83,7 @@ function isPathList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 10000 && value.every((entry) => typeof entry === "string");
 }
 
-function sessionsAreGone(cwd: string): boolean {
+function holdsTranscripts(cwd: string): boolean {
   const root = getSessionsDir();
   let entries: string[];
   try { entries = fs.readdirSync(root); }
@@ -91,7 +93,7 @@ function sessionsAreGone(cwd: string): boolean {
   }
   const own = getSessionDirNameForCwd(cwd);
   const prefix = `${own.startsWith("--") && own.endsWith("--") ? own.slice(0, -2) : own}-`;
-  return entries.includes(own) && !entries.some((entry) => (entry === own || entry.startsWith(prefix))
+  return entries.some((entry) => (entry === own || entry.startsWith(prefix))
     && fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
 }
 
@@ -283,6 +285,7 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       if (!isPathList(keep) || (paths !== null && !isPathList(paths))) throw invalid();
       invalidateSessionListCache();
       const inUse = [...keep, ...new Set((await listAllSessions()).map((session) => session.cwd))];
+      const ran = [...sessionCwds(), ...(await listArchivedSessions()).map((archive) => ({ cwd: archive.cwd, at: archive.created.getTime() }))];
       return holdSessionStarts(async (liveCwds) => {
         const cleanup: WorktreeCleanup = { removed: [], kept: [] };
         for (const tree of await listWorktrees(directory)) {
@@ -290,8 +293,11 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
           try {
             const root = new Set([tree.path]);
             const unused = () => ![...inUse, ...liveCwds()].some((used) => isPathWithinRoots(used, root));
-            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || !unused()) continue;
+            const stat = fs.lstatSync(tree.path);
+            const sessionRan = ran.some((entry) => entry.at >= stat.birthtimeMs && isPathWithinRoots(entry.cwd, root));
+            if (stat.isSymbolicLink() || !sessionRan || holdsTranscripts(tree.path) || !unused()) continue;
             if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
+            if (paths) forgetSessionCwds(tree.path);
             cleanup.removed.push(tree);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);

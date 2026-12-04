@@ -48,6 +48,7 @@ type ChannelDeps = {
   runningChanged?(): void;
   sessionsChanged?(): void;
   channelsChanged?(ch: string): void;
+  started?(cwd: string): void;
 };
 const collision = () => new HostOpError(409, "session_running_elsewhere", "This session is already running on another link");
 const invalid = (message = "Invalid channel request") => new HostOpError(400, "invalid_request", message);
@@ -299,6 +300,7 @@ export class ChannelTable {
         commands: new Map(), internal: new Map(), ready, noteReady, readyTimer,
         startup: Promise.resolve(), exited: false, opened: false, fullFallback: false, adopted: adopted !== undefined };
       this.channels.set(ch, channel);
+      this.deps.started?.(channel.cwd);
       channel.lifecycle = new ChannelLifecycle({ stop: reason => { if (channel.adopted) return; this.deps.log(`channel ${ch}: stopping (${reason})`); this.stopChannel(channel, reason); }, onRunning: () => this.deps.runningChanged?.() });
       if (preparingLinkId) channel.lifecycle.setPreparing(preparingLinkId, true);
       channel.shared = new SharedRequests({ members: () => [...channel.members.keys()], isUp: id => channel.members.get(id)?.link.isUp() ?? false,
