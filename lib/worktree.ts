@@ -61,15 +61,19 @@ export function invalidateProjectCache(): void {
   globalThis.__piProjectCache?.clear();
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[], timeout = 10_000): Promise<string> {
   const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
-    timeout: 10_000,
+    timeout,
     maxBuffer: 1024 * 1024,
     // Pin the message locale so error-text matching (e.g. the dirty-worktree
     // detection in the DELETE route) works regardless of system language.
-    env: createGitEnvironment({ LC_ALL: "C" }),
+    env: createGitEnvironment({ LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" }),
   });
   return stdout.trim();
+}
+
+export function fetchBranch(cwd: string, branch: string): Promise<string> {
+  return git(cwd, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], 12_000);
 }
 
 /**
@@ -342,19 +346,17 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   mkdirSync(baseDir, { recursive: true });
   if (lstatSync(baseDir).isSymbolicLink() || !samePath(realPathOrSelf(baseDir), baseDir)) throw new Error("Worktree directory must not be a symbolic link");
 
-  // Reuse the branch if it already exists, otherwise create it at HEAD.
-  let branchExists = false;
-  try {
-    await git(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${trimmed}`]);
-    branchExists = true;
-  } catch {
-    branchExists = false;
-  }
+  const exists = (ref: string) => git(repoRoot, ["rev-parse", "--verify", "--quiet", ref]).then(() => true, () => false);
+  const branchExists = await exists(`refs/heads/${trimmed}`);
+  if (!branchExists) await fetchBranch(repoRoot, trimmed).catch(() => {});
+  const onOrigin = !branchExists && await exists(`refs/remotes/origin/${trimmed}`);
 
   const posixWorktreePath = worktreePath.replace(/\\/g, "/");
   try {
     if (branchExists) {
       await git(repoRoot, ["worktree", "add", "--", posixWorktreePath, trimmed]);
+    } else if (onOrigin) {
+      await git(repoRoot, ["worktree", "add", "--track", "-b", trimmed, "--", posixWorktreePath, `origin/${trimmed}`]);
     } else {
       await git(repoRoot, ["worktree", "add", "-b", trimmed, "--", posixWorktreePath]);
     }
@@ -396,7 +398,7 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   invalidateProjectCache();
 }
 
-function extractGitError(error: unknown): string {
+export function extractGitError(error: unknown): string {
   const stderr = (error as { stderr?: string }).stderr;
   if (typeof stderr === "string" && stderr.trim()) return stderr.trim();
   return error instanceof Error ? error.message : String(error);

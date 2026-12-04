@@ -165,6 +165,7 @@ app/api/
   uploads/route.ts                POST { id, host, name, size, type } start/resume a composer upload (SSE-mode path of the browser link's `up_start`) → { received, done }
   uploads/[id]/route.ts           PUT ?offset=N raw body ≤ 1 MiB, answered once the host acked it (409 `upload_offset` with { received }) | DELETE abort
   worktrees/route.ts              GET/POST/DELETE git worktrees
+  git/branches/route.ts           GET ?cwd=&hostId= branches of a repo (local and origin/*; upstream, ahead/behind, dirty, gone, keep-updated flag) | POST the same after `git fetch --prune origin` | PATCH { cwd, branch, autoUpdate }
 
 lib/
   dynamic.tsx          `dynamic()` over `React.lazy` + `Suspense`
@@ -255,6 +256,7 @@ lib/
   navigation-history.ts  pure back/forward view-history stack + shortcut matcher (⌘[/⌘], Alt+←/→)
   word-prediction.ts   pure ghost-text arithmetic (advance/accept) for composer word prediction
   worktree.ts          project/worktree resolution and git worktree operations
+  git-branches.ts      daemon side: `listBranches`, the keep-updated flag (`branch.<name>.ompwebAutoUpdate` in the repo's config), `updateBranch` (fetch, then ff or merge before a run), `branchUpdateNote`
 
 components/
   AppShell.tsx        layout + URL state + tab management
@@ -287,7 +289,7 @@ components/
   FileViewer.tsx      file content in a tab
   GhostMirror.tsx     textarea overlay painting ghost-text word completion
   TabBar.tsx          tab bar (Chat + open file tabs)
-  WorktreesPanel.tsx  file-panel Worktrees tab: list/switch/create/remove the active repo's worktrees
+  WorktreesPanel.tsx  file-panel Worktrees tab, and `WorktreePicker` (the same panel in a popover on the new-session screen): search, switch, create (also from a branch with no checkout), remove, keep-updated toggle
   ui/                 shared primitives: Dialog/Tooltip/Collapsible, fields, toast
 
 hooks/
@@ -1692,9 +1694,11 @@ during the wait.
 ### Worktrees and project grouping
 - `lib/worktree.ts` resolves linked worktree top-levels back to the main repo `projectRoot`; `listAllSessions()` attaches that to each `SessionInfo` so all worktrees for one repo are grouped together in the sidebar.
 - `/api/worktrees` delegates authorized operations and root grants to the owning daemon; only that host's session-list cache is invalidated on main.
-- New worktrees are created under `<repoRoot>-worktrees/<sanitized-branch>`. Existing branches are reused; otherwise `git worktree add -b` creates the branch.
+- New worktrees are created under `<repoRoot>-worktrees/<sanitized-branch>`. An existing local branch is reused; a name that exists only on origin (fetched first, best effort) gets a local tracking branch from `origin/<name>`; otherwise `git worktree add -b` creates the branch at HEAD.
 - Removing a dirty worktree returns `409` with `{ dirty: true }` so the UI can ask before retrying with `force`.
-- The file panel's **Worktrees** tab (`components/WorktreesPanel.tsx`) switches, creates, and removes worktrees; the new-session screen's worktree `<select>` (AppShell, shown when the selected workspace has 2+ worktrees) only switches. `SessionSidebar` owns the per-repo worktree cache and the actions and emits them as a `WorktreeContext` (`onWorktreeContextChange`, null unless the active workspace is a Git top-level repo); AppShell hands it to both. Switching moves the sidebar's effective cwd (where a new session starts), not the open session.
+- The file panel's **Worktrees** tab (`components/WorktreesPanel.tsx`) switches, creates, and removes worktrees; the new-session screen's `WorktreePicker` (AppShell) is the same panel in a popover. `SessionSidebar` owns the per-repo worktree cache and the actions and emits them as a `WorktreeContext` (`onWorktreeContextChange`, null unless the active workspace is a Git top-level repo); AppShell hands it to both. Switching moves the sidebar's effective cwd (where a new session starts), not the open session.
+- **Branches** (`lib/git-branches.ts`, `/api/git/branches`, ops `gitBranches`/`setBranchAutoUpdate`/`updateBranch`). The panel loads them itself, on mount and when the worktree list changes: one `git status` per checked-out branch, 8 at a time within 8 s (`dirty` stays null past that). Rows: the project root first as "No worktree", linked worktrees, then branches with no checkout (picking one calls `ctx.create`). A host without the op (501) shows worktrees only.
+- **Keep updated** is opt-in per branch, stored in the repo's own config (`branch.<name>.ompwebAutoUpdate`, like the pool's `ompwebPoolProject`), so it lives on the owning host. `runAgentCommand` calls `session.updateBranch(command)` for a `prompt` without `streamingBehavior`, under the send fence like an upload attach. The daemon fetches `origin/<branch>` and runs `git merge --ff` (never a rebase), only in a linked worktree on a branch (never the project root: a session started there is bound to nothing) and never in a dirty tree (`git status --porcelain`, untracked files included). A conflict is undone with `git merge --abort`. Conflicts and skips append `branchUpdateNote` to the prompt text; every outcome emits a `notice` frame carrying `branchUpdate`, which `useAgentSession` localizes. Slash-command prompts, a running session, `send_to_session`/`new_session` prompts and auto-resume skip it, and a failed op never blocks the prompt. A fake wrapper that gets a `prompt` through `runAgentCommand` needs `withPendingCommand` and `updateBranch`.
 - Explorer and Git pair `explorerCwd` with its owning host. Each file tab instead retains its source host/cwd/session; relative links and downloads use that source after chat switches. Worktree caches, contexts and pending actions also include host identity.
 - Sessions whose cwd points at a removed worktree are inferred back into the main project instead of becoming a phantom project row.
 

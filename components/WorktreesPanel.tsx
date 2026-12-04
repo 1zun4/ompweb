@@ -1,18 +1,53 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Check, GitFork, Plus, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ComponentPropsWithoutRef } from "react";
+import { Popover } from "@base-ui/react/popover";
+import { ArrowDown, ArrowUp, Check, GitFork, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
+import { formatApiError } from "@/lib/i18n/api-error";
 import { comparableProjectPath } from "@/lib/comparable-path";
-import { displayCwd, type WorktreeContext } from "./SessionSidebar-helpers";
-import { PathLabel } from "./SessionSidebar-chrome";
+import type { GitBranch, GitBranches } from "@/lib/git-types";
+import { displayCwd, projectLabel, type WorktreeContext } from "./SessionSidebar-helpers";
+import { PathLabel, SidebarIconButton } from "./SessionSidebar-chrome";
+
+const MAX_BRANCH_ROWS = 200;
+const MONO = { flex: 1, fontFamily: "var(--font-mono)" } as const;
+const COUNT = { display: "inline-flex", alignItems: "center", flexShrink: 0, color: "var(--text-dim)", fontSize: 11, fontVariantNumeric: "tabular-nums" } as const;
+
+function BranchStatus({ branch, lead }: { branch?: GitBranch; lead?: string | null }) {
+  const { t } = useI18n();
+  const meta = [lead, branch?.upstream].filter(Boolean).join(" · ");
+  return (
+    <>
+      {meta && <span className="picker-row-meta" title={meta}>{meta}</span>}
+      {branch?.gone && <span style={{ flexShrink: 0, color: "var(--status-error)", fontSize: 10 }}>{t("sessionSidebar.upstreamGone")}</span>}
+      {!!branch?.ahead && (
+        <span role="img" aria-label={t("sessionSidebar.ahead", { count: branch.ahead })} title={t("sessionSidebar.ahead", { count: branch.ahead })} style={COUNT}>
+          <ArrowUp size={10} strokeWidth={2} aria-hidden="true" />{branch.ahead}
+        </span>
+      )}
+      {!!branch?.behind && (
+        <span role="img" aria-label={t("sessionSidebar.behind", { count: branch.behind })} title={t("sessionSidebar.behind", { count: branch.behind })} style={COUNT}>
+          <ArrowDown size={10} strokeWidth={2} aria-hidden="true" />{branch.behind}
+        </span>
+      )}
+      {branch?.dirty && (
+        <span role="img" aria-label={t("sessionSidebar.dirty")} title={t("sessionSidebar.dirty")}
+          style={{ width: 6, height: 6, flexShrink: 0, borderRadius: "50%", background: "var(--status-modified)" }} />
+      )}
+    </>
+  );
+}
 
 /** File-panel Worktrees tab: the active Git workspace's worktrees — the only
  *  place to switch, create, and remove them. Switching moves the sidebar's
  *  effective cwd (where a new session starts); the open session is unchanged. */
-export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
+export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | null; onSelected?: () => void }) {
   const { t } = useI18n();
   const [homeDir, setHomeDir] = useState("");
+  const [query, setQuery] = useState("");
+  const [listing, setListing] = useState<GitBranches | null>(null);
   const [newOpen, setNewOpen] = useState(false);
   const [newBranch, setNewBranch] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -20,6 +55,8 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const newInputRef = useRef<HTMLInputElement>(null);
   const hostId = ctx?.error ? undefined : ctx?.hostId;
+  const projectRoot = ctx?.error ? undefined : ctx?.projectRoot;
+  const worktreesKey = ctx?.worktrees.map((wt) => `${wt.path}\n${wt.branch ?? ""}`).join("\n");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -28,6 +65,26 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
       .then((r) => r.json()).then((d: { home?: string }) => { if (!controller.signal.aborted && d.home) setHomeDir(d.home); }).catch(() => {});
     return () => controller.abort();
   }, [hostId]);
+
+  const loadBranches = useCallback(async (fetchOrigin: boolean, signal?: AbortSignal) => {
+    if (!hostId || !projectRoot) return;
+    const res = fetchOrigin
+      ? await fetch("/api/git/branches", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: projectRoot, hostId }), signal })
+      : await fetch(`/api/git/branches?${new URLSearchParams({ cwd: projectRoot, hostId })}`, { signal });
+    const data = await res.json().catch(() => ({})) as Partial<GitBranches> & { error?: string; code?: string };
+    if (!res.ok || !data.branches) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
+    if (signal?.aborted) return;
+    setListing({ branches: data.branches, fetchError: data.fetchError ?? null });
+    if (data.fetchError) setError(data.fetchError);
+  }, [hostId, projectRoot]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadBranches(false, controller.signal).catch(() => {});
+    return () => controller.abort();
+  }, [loadBranches, worktreesKey]);
+
+  const branches = useMemo(() => new Map(listing?.branches.map((branch) => [branch.name, branch])), [listing]);
 
   if (!ctx || ctx.error) {
     return (
@@ -45,29 +102,12 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
     setError(null);
   };
 
-  const handleCreate = async () => {
-    const branch = newBranch.trim();
-    if (!branch || busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await ctx.create(branch);
-      setNewOpen(false);
-      setNewBranch("");
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRemove = async (path: string, force: boolean) => {
+  const run = async (action: () => Promise<void>) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      // Dirty worktree — ask the user to confirm a force removal.
-      setConfirmRemove(await ctx.remove(path, force) === "dirty" ? path : null);
+      await action();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -75,87 +115,134 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
     }
   };
 
+  const handleCreate = (name: string) => {
+    const branch = name.trim();
+    if (!branch) return;
+    void run(async () => {
+      await ctx.create(branch);
+      setNewOpen(false);
+      setNewBranch("");
+      onSelected?.();
+    });
+  };
+
+  const handleRemove = (path: string, force: boolean) => void run(async () => {
+    // Dirty worktree — ask the user to confirm a force removal.
+    setConfirmRemove(await ctx.remove(path, force) === "dirty" ? path : null);
+  });
+
+  const handleAutoUpdate = (branch: GitBranch) => void run(async () => {
+    const res = await fetch("/api/git/branches", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: ctx.projectRoot, hostId: ctx.hostId, branch: branch.name, autoUpdate: !branch.autoUpdate }),
+    });
+    const data = await res.json().catch(() => ({})) as { error?: string; code?: string };
+    if (!res.ok) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
+    await loadBranches(false);
+  });
+
   const foldedCurrent = comparableProjectPath(ctx.currentPath);
+  const needle = query.trim().toLowerCase();
+  const worktrees = ctx.worktrees.filter((wt) =>
+    `${wt.isMain ? t("sessionSidebar.noWorktree") : ""} ${wt.branch ?? projectLabel(wt.path)}`.toLowerCase().includes(needle));
+  const others = (listing?.branches ?? []).filter((branch) => !branch.worktree && branch.name.toLowerCase().includes(needle));
 
   return (
-    <div style={{ height: "100%", overflowY: "auto" }}>
-      {ctx.worktrees.map((wt) => {
-        const isCurrent = comparableProjectPath(wt.path) === foldedCurrent;
-        if (confirmRemove === wt.path) {
+    <div style={{ height: "100%", minHeight: 0, display: "flex", flexDirection: "column" }}>
+      <div style={{ display: "flex", alignItems: "center", flexShrink: 0, paddingRight: 6 }}>
+        <label className="picker-search" style={{ flex: 1, minWidth: 0, marginRight: 4 }}>
+          <Search size={13} strokeWidth={1.8} color="var(--text-dim)" aria-hidden="true" />
+          <input
+            type="search"
+            autoComplete="off"
+            spellCheck={false}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t("sessionSidebar.searchBranches")}
+            aria-label={t("sessionSidebar.searchBranches")}
+          />
+        </label>
+        <SidebarIconButton label={t("sessionSidebar.fetchOrigin")} disabled={busy} onClick={() => void run(() => loadBranches(true))}>
+          <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
+        </SidebarIconButton>
+      </div>
+
+      <div className="picker-list" style={{ flex: 1 }}>
+        {worktrees.map((wt) => {
+          const isCurrent = comparableProjectPath(wt.path) === foldedCurrent;
+          const branch = wt.branch === null ? undefined : branches.get(wt.branch);
+          if (confirmRemove === wt.path) {
+            return (
+              <div key={wt.path} style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 8px", borderRadius: "var(--radius-control)", background: "color-mix(in srgb, var(--accent) 6%, transparent)" }}>
+                <span style={{ flex: 1, fontSize: 11, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {t("sessionSidebar.uncommittedForceRemove")}
+                </span>
+                <button
+                  onClick={() => handleRemove(wt.path, true)}
+                  disabled={busy}
+                  style={{ padding: "3px 9px", background: "var(--accent-strong)", border: "none", borderRadius: "var(--radius-control)", color: "var(--on-accent)", fontSize: 11, fontWeight: 600, cursor: "pointer", flexShrink: 0 }}
+                >
+                  {t("sessionSidebar.force")}
+                </button>
+                <button
+                  onClick={() => setConfirmRemove(null)}
+                  style={{ padding: "3px 9px", background: "var(--bg-hover)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", color: "var(--text-muted)", fontSize: 11, cursor: "pointer", flexShrink: 0 }}
+                >
+                  {t("sessionSidebar.cancel")}
+                </button>
+              </div>
+            );
+          }
           return (
-            <div key={wt.path} style={{ display: "flex", alignItems: "center", gap: 6, padding: "7px 10px", borderBottom: "1px solid var(--border)", background: "color-mix(in srgb, var(--accent) 6%, transparent)" }}>
-              <span style={{ flex: 1, fontSize: 11, color: "var(--text)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {t("sessionSidebar.uncommittedForceRemove")}
-              </span>
+            <div key={wt.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
               <button
-                onClick={() => void handleRemove(wt.path, true)}
-                disabled={busy}
-                style={{ padding: "3px 9px", background: "var(--accent-strong)", border: "none", borderRadius: "var(--radius-control)", color: "var(--on-accent)", fontSize: 11, fontWeight: 600, cursor: "pointer", flexShrink: 0 }}
+                type="button"
+                className="picker-row"
+                data-active={isCurrent}
+                aria-pressed={isCurrent}
+                title={wt.path}
+                onClick={() => { ctx.select(wt.path); onSelected?.(); }}
+                style={{ flex: 1, minWidth: 0 }}
               >
-                {t("sessionSidebar.force")}
+                <span className="picker-check">{isCurrent && <Check size={11} strokeWidth={2.4} aria-hidden="true" />}</span>
+                {wt.isMain
+                  ? <PathLabel text={t("sessionSidebar.noWorktree")} style={{ flex: 1 }} />
+                  : <PathLabel text={wt.branch ?? displayCwd(wt.path, homeDir)} style={MONO} />}
+                <BranchStatus branch={branch} lead={wt.isMain ? wt.branch : null} />
               </button>
-              <button
-                onClick={() => setConfirmRemove(null)}
-                style={{ padding: "3px 9px", background: "var(--bg-hover)", border: "1px solid var(--border)", borderRadius: "var(--radius-control)", color: "var(--text-muted)", fontSize: 11, cursor: "pointer", flexShrink: 0 }}
-              >
-                {t("sessionSidebar.cancel")}
-              </button>
+              {!wt.isMain && branch?.local && (
+                <SidebarIconButton label={t("sessionSidebar.autoUpdate")} active={branch.autoUpdate} disabled={busy} onClick={() => handleAutoUpdate(branch)}>
+                  <RefreshCw size={12} strokeWidth={2} aria-hidden="true" />
+                </SidebarIconButton>
+              )}
+              {!wt.isMain && !onSelected && (
+                <SidebarIconButton label={t("sessionSidebar.removeWorktreeTitle", { path: wt.path })} disabled={busy} onClick={() => handleRemove(wt.path, false)}>
+                  <Trash2 size={12} strokeWidth={2} aria-hidden="true" />
+                </SidebarIconButton>
+              )}
             </div>
           );
-        }
-        return (
-          <div key={wt.path} style={{ display: "flex", alignItems: "center", borderBottom: "1px solid var(--border)" }}>
-            <button
-              onClick={() => ctx.select(wt.path)}
-              aria-pressed={isCurrent}
-              title={wt.path}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                display: "flex",
-                alignItems: "center",
-                gap: 7,
-                padding: "8px 10px",
-                background: "var(--bg)",
-                border: "none",
-                color: isCurrent ? "var(--text)" : "var(--text-muted)",
-                cursor: "pointer",
-                textAlign: "left",
-                fontSize: 11,
-                fontFamily: "var(--font-mono)",
-              }}
-            >
-              {isCurrent ? (
-                <Check size={10} strokeWidth={2} style={{ flexShrink: 0, color: "var(--accent)" }} aria-hidden="true" />
-              ) : (
-                <span style={{ width: 10, flexShrink: 0 }} />
-              )}
-              <PathLabel text={wt.branch ?? displayCwd(wt.path, homeDir)} style={{ flex: 1 }} />
-              {wt.isMain && <span style={{ flexShrink: 0, color: "var(--text-dim)", fontSize: 10 }}>{t("sessionSidebar.mainBadge")}</span>}
-            </button>
-            {!wt.isMain && (
-              <button
-                onClick={() => void handleRemove(wt.path, false)}
-                disabled={busy}
-                title={t("sessionSidebar.removeWorktreeTitle", { path: wt.path })}
-                aria-label={t("sessionSidebar.removeWorktreeTitle", { path: wt.path })}
-                style={{
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                  width: 34, height: 28, padding: 0, marginRight: 4,
-                  background: "none", border: "none",
-                  color: "var(--text-dim)", cursor: "pointer",
-                  borderRadius: "var(--radius-control)", flexShrink: 0,
-                  transition: "color var(--dur-fast) var(--ease-out-warm), background var(--dur-fast) var(--ease-out-warm)",
-                }}
-                onMouseEnter={(e) => { e.currentTarget.style.color = "var(--accent)"; e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 8%, transparent)"; }}
-                onMouseLeave={(e) => { e.currentTarget.style.color = "var(--text-dim)"; e.currentTarget.style.background = "none"; }}
-              >
-                <Trash2 size={12} strokeWidth={2} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        );
-      })}
+        })}
+
+        {others.length > 0 && <div className="picker-group-label">{t("sessionSidebar.branches")}</div>}
+        {others.slice(0, MAX_BRANCH_ROWS).map((branch) => (
+          <button
+            key={branch.name}
+            type="button"
+            className="picker-row"
+            disabled={busy}
+            title={t("sessionSidebar.createWorktreeFor", { branch: branch.name })}
+            onClick={() => handleCreate(branch.name)}
+          >
+            <span className="picker-check" style={{ color: "var(--text-dim)" }}><Plus size={11} strokeWidth={2.4} aria-hidden="true" /></span>
+            <PathLabel text={branch.local ? branch.name : `origin/${branch.name}`} style={MONO} />
+            <BranchStatus branch={branch} />
+          </button>
+        ))}
+        {others.length > MAX_BRANCH_ROWS && <div className="picker-empty">{t("sessionSidebar.moreBranches", { count: others.length - MAX_BRANCH_ROWS })}</div>}
+        {worktrees.length === 0 && others.length === 0 && <div className="picker-empty">{t("sessionSidebar.noBranchMatches")}</div>}
+      </div>
 
       {!newOpen ? (
         <button
@@ -170,9 +257,11 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
             alignItems: "center",
             gap: 7,
             width: "100%",
+            flexShrink: 0,
             padding: "8px 10px",
             background: "none",
             border: "none",
+            borderTop: "1px solid var(--border)",
             color: "var(--text-muted)",
             cursor: "pointer",
             textAlign: "left",
@@ -183,7 +272,7 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
           <span>{t("sessionSidebar.newWorktree")}</span>
         </button>
       ) : (
-        <div style={{ padding: "6px 8px" }}>
+        <div style={{ flexShrink: 0, padding: "6px 8px", borderTop: "1px solid var(--border)" }}>
           <input
             ref={newInputRef}
             value={newBranch}
@@ -194,7 +283,7 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 e.preventDefault();
-                void handleCreate();
+                handleCreate(newBranch);
               }
               if (e.key === "Escape") closeNew();
             }}
@@ -215,7 +304,7 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
           />
           <div style={{ display: "flex", gap: 5, marginTop: 5 }}>
             <button
-              onClick={() => void handleCreate()}
+              onClick={() => handleCreate(newBranch)}
               disabled={busy || !newBranch.trim()}
               style={{
                 flex: 1,
@@ -252,6 +341,7 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
       )}
       {error && (
         <div role="alert" style={{
+          flexShrink: 0,
           padding: "5px 10px 8px",
           color: "var(--accent)",
           fontSize: 11,
@@ -262,5 +352,39 @@ export function WorktreesPanel({ ctx }: { ctx: WorktreeContext | null }) {
         </div>
       )}
     </div>
+  );
+}
+
+export function WorktreePicker({ ctx, ...trigger }: { ctx: WorktreeContext } & Pick<ComponentPropsWithoutRef<"button">, "aria-label" | "aria-describedby">) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const folded = comparableProjectPath(ctx.currentPath);
+  const current = ctx.worktrees.find((wt) => comparableProjectPath(wt.path) === folded);
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger {...trigger} className="themed-select-trigger workspace-select-trigger">
+        <span className="themed-select-value">
+          {!current || current.isMain ? t("sessionSidebar.noWorktree") : current.branch ?? projectLabel(current.path)}
+        </span>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner side="bottom" align="start" sideOffset={6} collisionPadding={8} style={{ zIndex: 1100 }}>
+          <Popover.Popup
+            className="picker-panel"
+            aria-label={t("sessionSidebar.switchWorktree")}
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              width: "max(320px, var(--anchor-width))",
+              maxWidth: "calc((100vw - 16px) / var(--ui-scale))",
+              height: "min(420px, calc(var(--available-height) / var(--ui-scale) - 8px))",
+              outline: "none",
+            }}
+          >
+            <WorktreesPanel ctx={ctx} onSelected={() => setOpen(false)} />
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }

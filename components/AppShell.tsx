@@ -12,6 +12,7 @@ import { useMobileSidebarGestures } from "@/hooks/useMobileSidebarGestures";
 import { SessionSidebar } from "./SessionSidebar";
 import type { SearchMatchTarget } from "./SessionSearchMatches";
 import type { WorktreeContext } from "./SessionSidebar-helpers";
+import { WorktreePicker } from "./WorktreesPanel";
 import { ToastProvider } from "./ui/toast";
 import { toast } from "./ui/toast";
 import { notificationHistory, useUnreadNotificationCount } from "@/lib/notification-history";
@@ -2799,20 +2800,13 @@ export function AppShell({ appName }: { appName: string }) {
                   </div>
                   {/* The workspace's worktrees: picking one sets where the new
                       session starts (same switch as the file panel's Worktrees tab). */}
-                  {worktreeCtx && !worktreeCtx.error && worktreeCtx.hostId === newSessionHostKey && worktreeCtx.worktrees.length > 1
+                  {worktreeCtx && !worktreeCtx.error && worktreeCtx.hostId === newSessionHostKey
                     && comparableProjectPath(worktreeCtx.projectRoot) === comparableProjectPath(newSessionProject) && (
                     <div className="new-session-workspace-control">
                       <span className="new-session-workspace-icon" aria-hidden="true">
                         <GitBranch size={17} strokeWidth={1.8} />
                       </span>
-                      <ThemedSelect
-                        className="workspace-select-trigger"
-                        aria-label={t("sessionSidebar.switchWorktree")}
-                        aria-describedby="new-session-workspace-path"
-                        value={worktreeCtx.currentPath}
-                        onChange={(path) => worktreeCtx.select(path)}
-                        options={worktreeCtx.worktrees.map((wt) => ({ value: wt.path, label: wt.branch ?? getFileName(wt.path) }))}
-                      />
+                      <WorktreePicker ctx={worktreeCtx} aria-label={t("sessionSidebar.switchWorktree")} aria-describedby="new-session-workspace-path" />
                       <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
                     </div>
                   )}

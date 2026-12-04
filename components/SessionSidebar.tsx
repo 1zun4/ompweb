@@ -1414,7 +1414,10 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
       const newWt: WorktreeEntry = { path: newWorktreePath, branch, isMain: false };
       return { ...prev, [key]: { ...existing, forCwd: newWorktreePath, worktrees: [...existing.worktrees, newWt] } };
     });
-    if (selectedWorkspaceRef.current === sourceKey) setSelectedCwd(newWorktreePath);
+    if (selectedWorkspaceRef.current === sourceKey) {
+      provisionalSelectionRef.current = false;
+      setSelectedCwd(newWorktreePath);
+    }
     setWtRefreshKey((k) => k + 1);
     loadSessions(false);
     void loadProjects();
@@ -1561,7 +1564,11 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
       worktrees: activeGitState.worktrees,
       error: activeGitState.error,
       currentPath: current?.path ?? activeGitState.projectRoot,
-      select: (path) => { if (selectedWorkspaceRef.current === hostProjectKey(selectedHostId, selectedCwd ?? "")) setSelectedCwd(path); },
+      select: (path) => {
+        if (selectedWorkspaceRef.current !== hostProjectKey(selectedHostId, selectedCwd ?? "")) return;
+        provisionalSelectionRef.current = false;
+        setSelectedCwd(path);
+      },
       create: handleCreateWorktree,
       remove: handleRemoveWorktree,
     };

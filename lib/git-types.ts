@@ -29,3 +29,29 @@ export interface GitFileDiffResponse {
   status?: GitFileStatusKind;
   patch?: string;
 }
+
+export interface GitBranch {
+  name: string;
+  local: boolean;
+  remote: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  gone: boolean;
+  worktree: string | null;
+  dirty: boolean | null;
+  autoUpdate: boolean;
+}
+
+export interface GitBranches {
+  branches: GitBranch[];
+  fetchError: string | null;
+}
+
+export interface BranchUpdate {
+  branch: string;
+  upstream: string;
+  status: "updated" | "conflict" | "dirty" | "fetch_failed" | "merge_failed";
+  files: string[];
+  detail: string;
+}
