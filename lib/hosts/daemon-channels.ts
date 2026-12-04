@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import type { SpawnRequest, SpawnResult } from "./host";
 import type { RpcTransport } from "../omp/rpc-transport";
 import { readSessionHeaderSync } from "../omp/session-files";
@@ -268,7 +269,9 @@ export class ChannelTable {
     const pending = { cwd: spawned.cwd };
     this.adopting.add(pending);
     try {
-      while (this.held) await this.held;
+      let waited = false;
+      while (this.held) { waited = true; await this.held; }
+      if (waited && !existsSync(spawned.cwd)) throw new HostOpError(409, "cwd_removed", "The runner's working directory was removed while it connected");
       const prepared = this.deps.prepareLaunch(launch);
       const identity = (prepared.sessionFile ? this.identity(prepared) : null) ?? (sessionId && isValidSessionId(sessionId) ? sessionId : null);
       const key = identity ?? (prepared.sessionFile || null);

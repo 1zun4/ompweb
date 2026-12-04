@@ -369,7 +369,7 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   return { path: worktreePath, branch: trimmed };
 }
 
-export async function removeWorktree(cwd: string, worktreePath: string, force = false): Promise<void> {
+export async function removeWorktree(cwd: string, worktreePath: string, force = false, stillRemovable: () => boolean = () => true): Promise<boolean> {
   const repoRoot = await getRepoRoot(cwd);
   repairWorktreeGitdirs(repoRoot);
   const worktrees = await listWorktrees(cwd);
@@ -382,6 +382,7 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   if (target.isMain) throw new Error("Cannot remove the main worktree");
 
   const posixPath = target.path.replace(/\\/g, "/");
+  if (!stillRemovable()) return false;
   try {
     await git(cwd, ["worktree", "remove", ...(force ? ["--force"] : []), posixPath]);
   } catch (error) {
@@ -396,6 +397,7 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   }
 
   invalidateProjectCache();
+  return true;
 }
 
 export function extractGitError(error: unknown): string {

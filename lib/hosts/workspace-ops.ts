@@ -284,8 +284,9 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
           if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
           try {
             const root = new Set([tree.path]);
-            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || [...inUse, ...liveCwds()].some((used) => isPathWithinRoots(used, root))) continue;
-            if (paths) await removeWorktree(directory, tree.path);
+            const unused = () => ![...inUse, ...liveCwds()].some((used) => isPathWithinRoots(used, root));
+            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || !unused()) continue;
+            if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
             cleanup.removed.push(tree);
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
