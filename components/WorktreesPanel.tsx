@@ -56,7 +56,7 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
-  const [leftover, setLeftover] = useState<WorktreeCleanup["removed"] | null>(null);
+  const [leftover, setLeftover] = useState<WorktreeCleanup | null>(null);
   const newInputRef = useRef<HTMLInputElement>(null);
   const latestLoad = useRef(0);
   const hostId = ctx?.error ? undefined : ctx?.hostId;
@@ -152,15 +152,22 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
     await loadBranches(false);
   });
 
-  const handleClean = (confirmed: WorktreeCleanup["removed"] | null) => void run(async () => {
+  const treeName = (tree: WorktreeCleanup["removed"][number]) => tree.branch ?? projectLabel(tree.path);
+  const keptText = (kept: WorktreeCleanup["kept"]) => t("sessionSidebar.cleanUpKept", {
+    worktrees: kept.map((tree) => `${treeName(tree)} (${tree.dirty ? t("sessionSidebar.dirty") : tree.error})`).join(", "),
+  });
+
+  const handleClean = (confirmed: WorktreeCleanup | null) => void run(async () => {
     setLeftover(null);
-    const { removed, kept } = await ctx.clean(confirmed && confirmed.map((tree) => tree.path));
-    const name = (tree: WorktreeCleanup["removed"][number]) => tree.branch ?? projectLabel(tree.path);
-    if (!confirmed) {
-      if (removed.length) setLeftover(removed);
-      else if (!kept.length) toast.info(t("sessionSidebar.cleanUpNone"));
-    } else if (removed.length) toast.success(t("sessionSidebar.cleanedUp", { worktrees: removed.map(name).join(", ") }));
-    if (kept.length) throw new Error(t("sessionSidebar.cleanUpKept", { worktrees: kept.map((tree) => `${name(tree)} (${tree.dirty ? t("sessionSidebar.dirty") : tree.error})`).join(", ") }));
+    const found = await ctx.clean(confirmed && confirmed.removed.map((tree) => tree.path));
+    if (!confirmed && found.removed.length) {
+      setLeftover(found);
+      return;
+    }
+    if (confirmed && found.removed.length) toast.success(t("sessionSidebar.cleanedUp", { worktrees: found.removed.map(treeName).join(", ") }));
+    const kept = [...(confirmed?.kept ?? []), ...found.kept];
+    if (kept.length) throw new Error(keptText(kept));
+    if (!confirmed) toast.info(t("sessionSidebar.cleanUpNone"));
   });
 
   const foldedCurrent = comparableProjectPath(ctx.currentPath);
@@ -381,8 +388,8 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
         open={leftover !== null}
         onOpenChange={(open) => { if (!open) setLeftover(null); }}
         title={t("sessionSidebar.cleanUpTitle")}
-        description={`${t("sessionSidebar.cleanUpConfirm")}\n\n${(leftover ?? []).map((tree) => tree.branch ?? tree.path).join("\n")}`}
-        confirmLabel={t("sessionSidebar.cleanUpAction", { count: leftover?.length ?? 0 })}
+        description={[t("sessionSidebar.cleanUpConfirm"), leftover?.removed.map((tree) => tree.branch ?? tree.path).join("\n"), leftover?.kept.length ? keptText(leftover.kept) : ""].filter(Boolean).join("\n\n")}
+        confirmLabel={t("sessionSidebar.cleanUpAction", { count: leftover?.removed.length ?? 0 })}
         cancelLabel={t("sessionSidebar.cancel")}
         danger
         onConfirm={() => handleClean(leftover)}
