@@ -184,7 +184,7 @@ export interface WorkspaceService {
   stop(): Promise<void>;
 }
 
-export function createWorkspaceService(uploads: StagedUploads, emit: (id: string, epoch: string, event: WorkspaceFileEvent) => void, holdSessionStarts: <T>(action: (liveCwds: string[]) => Promise<T>) => Promise<T> = (action) => action([])): WorkspaceService {
+export function createWorkspaceService(uploads: StagedUploads, emit: (id: string, epoch: string, event: WorkspaceFileEvent) => void, holdSessionStarts: <T>(action: (liveCwds: () => string[]) => Promise<T>) => Promise<T> = (action) => action(() => [])): WorkspaceService {
   const reads = new WorkspaceReads();
   const clones = new WorkspaceClones();
   let epoch = 0;
@@ -278,13 +278,13 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       if (!isPathList(keep) || (paths !== null && !isPathList(paths))) throw invalid();
       return holdSessionStarts(async (liveCwds) => {
         invalidateSessionListCache();
-        const inUse = [...keep, ...liveCwds, ...new Set((await listAllSessions()).map((session) => session.cwd))];
+        const inUse = [...keep, ...new Set((await listAllSessions()).map((session) => session.cwd))];
         const cleanup: WorktreeCleanup = { removed: [], kept: [] };
         for (const tree of await listWorktrees(directory)) {
           if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
           try {
             const root = new Set([tree.path]);
-            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || inUse.some((used) => isPathWithinRoots(used, root))) continue;
+            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || [...inUse, ...liveCwds()].some((used) => isPathWithinRoots(used, root))) continue;
             if (paths) await removeWorktree(directory, tree.path);
             cleanup.removed.push(tree);
           } catch (error) {

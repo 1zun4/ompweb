@@ -73,6 +73,7 @@ export class ChannelTable {
   private spawningCount = 0;
   private opening = 0;
   private held: Promise<void> | null = null;
+  private readonly adopting = new Set<{ cwd: string }>();
   private commandId = 0;
   private stopped = false;
   constructor(private readonly deps: ChannelDeps) {}
@@ -101,10 +102,10 @@ export class ChannelTable {
     return [...this.channels.values()].find(channel => (id !== null && channel.aliases.has(id)) || (file !== "" && channel.files.has(file)));
   }
 
-  async holdStarts<T>(action: (cwds: string[]) => Promise<T>): Promise<T> {
+  async holdStarts<T>(action: (liveCwds: () => string[]) => Promise<T>): Promise<T> {
     while (this.held) await this.held;
     if (this.opening > 0 || this.spawningCount > 0) throw new HostOpError(409, "session_starting", "A session is starting on this host. Try again in a moment.");
-    const run = action([...this.channels.values()].map(channel => channel.cwd));
+    const run = action(() => [...[...this.channels.values()].map(channel => channel.cwd), ...[...this.adopting].map(pending => pending.cwd)]);
     this.held = run.then(() => {}, () => {});
     try { return await run; }
     finally { this.held = null; }
@@ -264,15 +265,21 @@ export class ChannelTable {
   /** A channel whose omp the daemon did not start (a TUI's runner on the host socket); resolves with its id once hello is read.
    * Refuses (409) a session that already has a channel: two omps must never write one session file. */
   async adopt(spawned: SpawnResult, launch: SpawnRequest, sessionId?: string): Promise<string> {
-    while (this.held) await this.held;
-    const prepared = this.deps.prepareLaunch(launch);
-    const identity = (prepared.sessionFile ? this.identity(prepared) : null) ?? (sessionId && isValidSessionId(sessionId) ? sessionId : null);
-    const key = identity ?? (prepared.sessionFile || null);
-    if (this.find(identity, prepared.sessionFile) || (key !== null && this.spawning.has(key))) throw collision();
-    const channel = await this.create(prepared, identity, undefined, spawned);
-    channel.opened = true;
-    this.deps.channelsChanged?.(channel.ch);
-    return channel.ch;
+    const pending = { cwd: spawned.cwd };
+    this.adopting.add(pending);
+    try {
+      while (this.held) await this.held;
+      const prepared = this.deps.prepareLaunch(launch);
+      const identity = (prepared.sessionFile ? this.identity(prepared) : null) ?? (sessionId && isValidSessionId(sessionId) ? sessionId : null);
+      const key = identity ?? (prepared.sessionFile || null);
+      if (this.find(identity, prepared.sessionFile) || (key !== null && this.spawning.has(key))) throw collision();
+      const channel = await this.create(prepared, identity, undefined, spawned);
+      channel.opened = true;
+      this.deps.channelsChanged?.(channel.ch);
+      return channel.ch;
+    } finally {
+      this.adopting.delete(pending);
+    }
   }
 
   private async create(launch: SpawnRequest, identity: string | null, preparingLinkId?: string, adopted?: SpawnResult): Promise<Channel> {
