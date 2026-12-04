@@ -3,7 +3,7 @@ import { extractGitError, fetchBranch, git, listWorktrees } from "./worktree";
 
 const AUTO_UPDATE_KEY = "ompwebAutoUpdate";
 const MERGE_TIMEOUT_MS = 120_000;
-export const BRANCH_UPDATE_TIMEOUT_MS = MERGE_TIMEOUT_MS + 60_000;
+export const BRANCH_UPDATE_TIMEOUT_MS = MERGE_TIMEOUT_MS + 120_000;
 const updating = new Map<string, Promise<BranchUpdate | null>>();
 
 async function autoUpdateBranches(cwd: string): Promise<Set<string>> {
