@@ -81,9 +81,23 @@ function isPathList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 10000 && value.every((entry) => typeof entry === "string");
 }
 
+function isLegacySessionDir(name: string): boolean {
+  return name.startsWith("--") && name.endsWith("--");
+}
+
 function sessionDirsOf(name: string, entries: string[]): string[] {
-  const prefix = `${name.startsWith("--") && name.endsWith("--") ? name.slice(0, -2) : name}-`;
+  const prefix = `${isLegacySessionDir(name) ? name.slice(0, -2) : name}-`;
   return entries.filter((entry) => entry === name || entry.startsWith(prefix));
+}
+
+function holdsEncodedPath(directory: string, encoded: string): boolean {
+  const parts = encoded.split("-");
+  for (let count = parts.length; count > 0; count--) {
+    const next = path.join(directory, parts.slice(0, count).join("-"));
+    if (!fs.statSync(next, { throwIfNoEntry: false })?.isDirectory()) continue;
+    if (count === parts.length || holdsEncodedPath(next, parts.slice(count).join("-"))) return true;
+  }
+  return false;
 }
 
 function sessionsAreGone(cwd: string, otherTrees: string[]): boolean {
@@ -98,8 +112,9 @@ function sessionsAreGone(cwd: string, otherTrees: string[]): boolean {
   const matching = sessionDirsOf(own, entries);
   const longer = otherTrees.map(getSessionDirNameForCwd).filter((name) => name !== own && sessionDirsOf(own, [name]).length > 0);
   const ofOthers = new Set(longer.flatMap((name) => sessionDirsOf(name, matching)));
-  return matching.some((entry) => !ofOthers.has(entry))
-    && !matching.some((entry) => fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
+  const subpath = (entry: string) => entry.slice((isLegacySessionDir(own) ? own.length - 2 : own.length) + 1, isLegacySessionDir(entry) ? -2 : undefined);
+  const history = matching.some((entry) => entry === own || (!ofOthers.has(entry) && holdsEncodedPath(cwd, subpath(entry))));
+  return history && !matching.some((entry) => fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
 }
 
 async function worktreeMutation<T>(action: () => Promise<T>): Promise<T> {
