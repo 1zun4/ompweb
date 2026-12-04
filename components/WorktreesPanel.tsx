@@ -3,13 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithoutRef } from "react";
 import { Popover } from "@base-ui/react/popover";
-import { ArrowDown, ArrowUp, Check, GitFork, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, BrushCleaning, Check, GitFork, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import { formatApiError } from "@/lib/i18n/api-error";
 import { comparableProjectPath } from "@/lib/comparable-path";
 import type { GitBranch, GitBranches } from "@/lib/git-types";
+import type { WorktreeCleanup } from "@/lib/workspace-types";
 import { displayCwd, projectLabel, type WorktreeContext } from "./SessionSidebar-helpers";
 import { PathLabel, SidebarIconButton } from "./SessionSidebar-chrome";
+import { ConfirmDialog } from "./ui/field";
+import { toast } from "./ui/toast";
 
 const MAX_BRANCH_ROWS = 200;
 const MONO = { flex: 1, fontFamily: "var(--font-mono)" } as const;
@@ -53,6 +56,7 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const [leftover, setLeftover] = useState<WorktreeCleanup["removed"] | null>(null);
   const newInputRef = useRef<HTMLInputElement>(null);
   const latestLoad = useRef(0);
   const hostId = ctx?.error ? undefined : ctx?.hostId;
@@ -148,6 +152,19 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
     await loadBranches(false);
   });
 
+  const handleClean = (dryRun: boolean) => void run(async () => {
+    setLeftover(null);
+    const { removed, kept } = await ctx.clean(dryRun);
+    const name = (tree: WorktreeCleanup["removed"][number]) => tree.branch ?? projectLabel(tree.path);
+    if (dryRun) {
+      if (removed.length) setLeftover(removed);
+      else toast.info(t("sessionSidebar.cleanUpNone"));
+      return;
+    }
+    if (removed.length) toast.success(t("sessionSidebar.cleanedUp", { worktrees: removed.map(name).join(", ") }));
+    if (kept.length) throw new Error(t("sessionSidebar.cleanUpKept", { worktrees: kept.map((tree) => `${name(tree)} (${tree.dirty ? t("sessionSidebar.dirty") : tree.error})`).join(", ") }));
+  });
+
   const foldedCurrent = comparableProjectPath(ctx.currentPath);
   const needle = query.trim().toLowerCase();
   const worktrees = ctx.worktrees.filter((wt) =>
@@ -172,6 +189,11 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
         <SidebarIconButton label={t("sessionSidebar.fetchOrigin")} disabled={busy} onClick={() => void run(() => loadBranches(true))}>
           <RefreshCw size={13} strokeWidth={2} aria-hidden="true" />
         </SidebarIconButton>
+        {!onSelected && (
+          <SidebarIconButton label={t("sessionSidebar.cleanUpWorktrees")} disabled={busy} onClick={() => handleClean(true)}>
+            <BrushCleaning size={13} strokeWidth={2} aria-hidden="true" />
+          </SidebarIconButton>
+        )}
       </div>
 
       <div className="picker-list" style={{ flex: 1 }}>
@@ -357,6 +379,16 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
           {error}
         </div>
       )}
+      <ConfirmDialog
+        open={leftover !== null}
+        onOpenChange={(open) => { if (!open) setLeftover(null); }}
+        title={t("sessionSidebar.cleanUpTitle")}
+        description={`${t("sessionSidebar.cleanUpConfirm")}\n\n${(leftover ?? []).map((tree) => tree.branch ?? tree.path).join("\n")}`}
+        confirmLabel={t("sessionSidebar.cleanUpAction", { count: leftover?.length ?? 0 })}
+        cancelLabel={t("sessionSidebar.cancel")}
+        danger
+        onConfirm={() => handleClean(false)}
+      />
     </div>
   );
 }

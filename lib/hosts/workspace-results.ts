@@ -50,6 +50,9 @@ export function validWorkspaceResult(op: keyof WorkspaceOps, result: unknown): b
     case "updateBranch": return value.update === null || isRecord(value.update) && text(value.update.branch) && text(value.update.upstream)
       && ["updated", "conflict", "dirty", "fetch_failed", "merge_failed", "abort_failed"].includes(value.update.status as string)
       && Array.isArray(value.update.files) && value.update.files.length <= 200 && value.update.files.every(text) && text(value.update.detail);
+    case "cleanWorktrees": return [value.removed, value.kept].every((trees) => Array.isArray(trees) && trees.length <= 10000
+      && trees.every((tree) => isRecord(tree) && text(tree.path) && (tree.branch === null || text(tree.branch)) && typeof tree.isMain === "boolean"
+        && (trees === value.removed || typeof tree.dirty === "boolean" && text(tree.error))));
     case "gitStatus": return typeof value.isGitRepository === "boolean" && (value.repositoryRoot === null || text(value.repositoryRoot))
       && Array.isArray(value.files) && value.files.every((file) => isRecord(file) && text(file.filePath) && gitStatus(file.status)
         && typeof file.code === "string" && /^[MADRUC]$/.test(file.code) && text(file.indexStatus) && text(file.worktreeStatus)

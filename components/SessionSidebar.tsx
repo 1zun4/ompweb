@@ -16,6 +16,7 @@ import { useHostRows } from "@/hooks/useHostRows";
 import { HOST_STATUS_COLOR, hostName, hostStatusText } from "./host-status";
 import { partitionPinnedSessions, pinBeforeForDrop, restoreSessionPin, withSessionPinned, withSessionPinPlaced } from "@/lib/session-pins";
 import { comparableProjectPath } from "@/lib/comparable-path";
+import type { WorktreeCleanup } from "@/lib/workspace-types";
 import { initialSessionMatches } from "@/lib/initial-navigation";
 import type { SearchMatchTarget } from "./SessionSearchMatches";
 import { compileSearchQuery, scoreSearchFields, searchField, TITLE_WEIGHT } from "@/lib/session-search";
@@ -1465,6 +1466,33 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     return "removed";
   }, [selectedProject, selectedHostId, worktreeStateByProject, selectedCwd, loadProjects, loadSessions, t]);
 
+  const handleCleanWorktrees = useCallback(async (dryRun: boolean): Promise<WorktreeCleanup> => {
+    const activeState = selectedProject ? worktreeStateByProject[hostProjectKey(selectedHostId, normalizeProjectKey(selectedProject))] : undefined;
+    if (!activeState) return { removed: [], kept: [] };
+    const root = activeState.projectRoot;
+    const hostId = activeState.hostId;
+    if (selectedWorkspaceRef.current !== hostProjectKey(selectedHostId, selectedCwd ?? "")) throw new Error(t("errors.workspace_changed"));
+    const res = await fetch("/api/worktrees/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: root, hostId, keep: selectedCwd ? [selectedCwd] : [], dryRun }),
+    });
+    const data = await res.json().catch(() => ({})) as Partial<WorktreeCleanup> & { error?: string; code?: string };
+    if (!res.ok || !data.removed || !data.kept) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
+    if (!dryRun && data.removed.length) {
+      const gone = new Set(data.removed.map((tree) => comparableProjectPath(tree.path)));
+      setWorktreeStateByProject((prev) => {
+        const key = hostProjectKey(hostId, normalizeProjectKey(root));
+        const existing = prev[key];
+        return existing ? { ...prev, [key]: { ...existing, worktrees: existing.worktrees.filter((w) => !gone.has(comparableProjectPath(w.path))) } } : prev;
+      });
+      setWtRefreshKey((k) => k + 1);
+      loadSessions(false);
+      void loadProjects();
+    }
+    return { removed: data.removed, kept: data.kept };
+  }, [selectedProject, selectedHostId, worktreeStateByProject, selectedCwd, loadProjects, loadSessions, t]);
+
   // Clicking a session moves the effective cwd to that session's worktree.
   // Done on the click path (not via the selectedCwd prop sync) so it also
   // works when the prop value won't change — e.g. re-clicking the already
@@ -1571,8 +1599,9 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
       },
       create: handleCreateWorktree,
       remove: handleRemoveWorktree,
+      clean: handleCleanWorktrees,
     };
-  }, [showWorktreeSwitcher, activeGitState, selectedCwd, selectedHostId, handleCreateWorktree, handleRemoveWorktree]);
+  }, [showWorktreeSwitcher, activeGitState, selectedCwd, selectedHostId, handleCreateWorktree, handleRemoveWorktree, handleCleanWorktrees]);
   useEffect(() => {
     onWorktreeContextChange?.(worktreeContext);
   }, [onWorktreeContextChange, worktreeContext]);

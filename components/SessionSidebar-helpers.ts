@@ -2,6 +2,7 @@ import { isLinkUp, type HostStatus } from "@/lib/hosts/host";
 import type { SessionInfo } from "@/lib/types";
 import { LOCAL_HOST_ID, type ProjectSortMode } from "@/lib/project-ordering";
 import { comparableProjectPath } from "@/lib/comparable-path";
+import type { WorktreeCleanup } from "@/lib/workspace-types";
 interface WorktreeEntry {
   path: string;
   branch: string | null;
@@ -34,6 +35,7 @@ interface WorktreeContext {
   create(branch: string): Promise<void>;
   /** Resolves "dirty" when the worktree has uncommitted changes and force was false; rejects with a user-facing Error otherwise. */
   remove(path: string, force: boolean): Promise<"removed" | "dirty">;
+  clean(dryRun: boolean): Promise<WorktreeCleanup>;
 }
 /** Normalize a repository/project path for use as a Git-state map key. The
  *  same physical repo may be reached via different path spellings (forward /

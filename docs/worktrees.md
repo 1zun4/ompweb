@@ -62,6 +62,8 @@ Removing a worktree does not delete:
 
 If the worktree has uncommitted or untracked files, Git refuses the removal. ompweb then offers a force remove action. Force removal discards the uncommitted files in that checkout, so use it only when you no longer need those changes.
 
+The cleanup button in the Worktrees tab removes every worktree whose sessions were all deleted or archived, after showing you the list. It keeps the branches, worktrees with uncommitted changes, and worktrees no session ever ran in.
+
 ## Sessions and Worktrees
 
 ompweb groups sessions by project root, so sessions from the main checkout and linked worktrees appear together.
