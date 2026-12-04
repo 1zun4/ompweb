@@ -158,10 +158,8 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
     const name = (tree: WorktreeCleanup["removed"][number]) => tree.branch ?? projectLabel(tree.path);
     if (!confirmed) {
       if (removed.length) setLeftover(removed);
-      else toast.info(t("sessionSidebar.cleanUpNone"));
-      return;
-    }
-    if (removed.length) toast.success(t("sessionSidebar.cleanedUp", { worktrees: removed.map(name).join(", ") }));
+      else if (!kept.length) toast.info(t("sessionSidebar.cleanUpNone"));
+    } else if (removed.length) toast.success(t("sessionSidebar.cleanedUp", { worktrees: removed.map(name).join(", ") }));
     if (kept.length) throw new Error(t("sessionSidebar.cleanUpKept", { worktrees: kept.map((tree) => `${name(tree)} (${tree.dirty ? t("sessionSidebar.dirty") : tree.error})`).join(", ") }));
   });
 
