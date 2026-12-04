@@ -81,26 +81,7 @@ function isPathList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 10000 && value.every((entry) => typeof entry === "string");
 }
 
-function isLegacySessionDir(name: string): boolean {
-  return name.startsWith("--") && name.endsWith("--");
-}
-
-function sessionDirsOf(name: string, entries: string[]): string[] {
-  const prefix = `${isLegacySessionDir(name) ? name.slice(0, -2) : name}-`;
-  return entries.filter((entry) => entry === name || entry.startsWith(prefix));
-}
-
-function holdsEncodedPath(directory: string, encoded: string): boolean {
-  const parts = encoded.split("-");
-  for (let count = parts.length; count > 0; count--) {
-    const next = path.join(directory, parts.slice(0, count).join("-"));
-    if (!fs.statSync(next, { throwIfNoEntry: false })?.isDirectory()) continue;
-    if (count === parts.length || holdsEncodedPath(next, parts.slice(count).join("-"))) return true;
-  }
-  return false;
-}
-
-function sessionsAreGone(cwd: string, otherTrees: string[]): boolean {
+function sessionsAreGone(cwd: string): boolean {
   const root = getSessionsDir();
   let entries: string[];
   try { entries = fs.readdirSync(root); }
@@ -109,12 +90,9 @@ function sessionsAreGone(cwd: string, otherTrees: string[]): boolean {
     throw error;
   }
   const own = getSessionDirNameForCwd(cwd);
-  const matching = sessionDirsOf(own, entries);
-  const longer = otherTrees.map(getSessionDirNameForCwd).filter((name) => name !== own && sessionDirsOf(own, [name]).length > 0);
-  const ofOthers = new Set(longer.flatMap((name) => sessionDirsOf(name, matching)));
-  const subpath = (entry: string) => entry.slice((isLegacySessionDir(own) ? own.length - 2 : own.length) + 1, isLegacySessionDir(entry) ? -2 : undefined);
-  const history = matching.some((entry) => entry === own || (!ofOthers.has(entry) && holdsEncodedPath(cwd, subpath(entry))));
-  return history && !matching.some((entry) => fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
+  const prefix = `${own.startsWith("--") && own.endsWith("--") ? own.slice(0, -2) : own}-`;
+  return entries.includes(own) && !entries.some((entry) => (entry === own || entry.startsWith(prefix))
+    && fs.readdirSync(path.join(root, entry)).some((file) => file.endsWith(".jsonl")));
 }
 
 async function worktreeMutation<T>(action: () => Promise<T>): Promise<T> {
@@ -307,14 +285,12 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       const inUse = [...keep, ...new Set((await listAllSessions()).map((session) => session.cwd))];
       return holdSessionStarts(async (liveCwds) => {
         const cleanup: WorktreeCleanup = { removed: [], kept: [] };
-        const trees = await listWorktrees(directory);
-        for (const tree of trees) {
+        for (const tree of await listWorktrees(directory)) {
           if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
           try {
             const root = new Set([tree.path]);
             const unused = () => ![...inUse, ...liveCwds()].some((used) => isPathWithinRoots(used, root));
-            const others = trees.filter((other) => other !== tree).map((other) => other.path);
-            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path, others) || !unused()) continue;
+            if (fs.lstatSync(tree.path).isSymbolicLink() || !sessionsAreGone(tree.path) || !unused()) continue;
             if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
             cleanup.removed.push(tree);
           } catch (error) {
