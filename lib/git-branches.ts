@@ -12,8 +12,8 @@ async function autoUpdateBranches(cwd: string): Promise<Set<string>> {
   return new Set(out.split("\0").filter((entry) => entry.endsWith(suffix)).map((entry) => entry.slice("branch.".length, -suffix.length)));
 }
 
-async function isDirty(worktree: string): Promise<boolean> {
-  return await git(worktree, ["--no-optional-locks", "status", "--porcelain"], 5_000) !== "";
+export async function isDirty(worktree: string): Promise<boolean> {
+  return await git(worktree, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"], 5_000) !== "";
 }
 
 export async function listBranches(cwd: string, fetch: boolean): Promise<GitBranches> {

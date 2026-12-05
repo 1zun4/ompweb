@@ -25,7 +25,7 @@ import { resolveGithubRepo } from "../github-repo";
 import { repositoryKey } from "../git-clone";
 import { createGitEnvironment } from "../project-command-env";
 import { addWorktree, findCurrentWorktreePath, listWorktrees, removeWorktree, resolveProject, type WorktreeInfo } from "../worktree";
-import { listBranches, setBranchAutoUpdate, updateBranch } from "../git-branches";
+import { isDirty, listBranches, setBranchAutoUpdate, updateBranch } from "../git-branches";
 import { projectIdentityKey } from "../paths";
 import { invalidateSessionListCache, listAllSessions } from "../session-reader";
 import { getSessionDirNameForCwd, getSessionsDir } from "../omp/paths";
@@ -296,6 +296,10 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
             const stat = fs.lstatSync(tree.path);
             const sessionRan = ran.some((entry) => entry.at >= stat.birthtimeMs && isPathWithinRoots(entry.cwd, root));
             if (stat.isSymbolicLink() || !sessionRan || holdsTranscripts(tree.path) || !unused()) continue;
+            if (!paths && await isDirty(tree.path)) {
+              cleanup.kept.push({ ...tree, dirty: true, error: "Worktree contains modified or untracked files" });
+              continue;
+            }
             if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
             cleanup.removed.push(tree);
           } catch (error) {
