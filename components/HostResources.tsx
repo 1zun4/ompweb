@@ -39,14 +39,12 @@ function Bar({ percent, tone }: { percent: number; tone: string }) {
 
 const percentOf = (used: number, total: number) => total > 0 ? (used / total) * 100 : 0;
 
-/** Memory in use: the container's cgroup when it is capped below the machine, else the machine's. */
 export function memoryUsage(r: HostResources): { used: number; total: number } {
   return r.cgroupMemoryLimitBytes !== null && r.cgroupMemoryUsedBytes !== null
     ? { used: r.cgroupMemoryUsedBytes, total: r.cgroupMemoryLimitBytes }
     : { used: r.memoryTotalBytes - r.memoryAvailableBytes, total: r.memoryTotalBytes };
 }
 
-/** The fullest disk, which is the one about to run out. */
 export function fullestDisk(r: HostResources): { used: number; total: number } | null {
   let fullest: { used: number; total: number } | null = null;
   for (const disk of r.disks) {
@@ -62,7 +60,6 @@ export function isHostLow(r: HostResources): boolean {
   return percentOf(memory.used, memory.total) >= WARN_PERCENT || (disk !== null && percentOf(disk.used, disk.total) >= WARN_PERCENT);
 }
 
-/** Every host's latest resource report, polled while the tab is visible. */
 export function useHostResources(intervalMs = 5_000): { hosts: HostResourcesRow[] | null; failed: boolean } {
   const [state, setState] = useState<{ hosts: HostResourcesRow[] | null; failed: boolean }>({ hosts: null, failed: false });
   useEffect(() => {
@@ -190,7 +187,6 @@ function ResourceDetails({ resources, t }: { resources: HostResources; t: Transl
   );
 }
 
-/** One host's full resource overview; follows the live reports while open. */
 export function HostResourcesDialog({ hostId, onClose }: { hostId: string; onClose: () => void }) {
   const { t } = useI18n();
   const { hosts, failed } = useHostResources();
@@ -215,7 +211,6 @@ export function HostResourcesDialog({ hostId, onClose }: { hostId: string; onClo
   );
 }
 
-/** Sidebar section: CPU, memory and the fullest disk of every host; a row opens its full overview. */
 export function HostResourcesBar() {
   const { t } = useI18n();
   const { hosts, failed } = useHostResources();
@@ -225,7 +220,6 @@ export function HostResourcesBar() {
     try {
       if (window.localStorage.getItem(COLLAPSED_STORAGE_KEY) === "false") setCollapsed(false);
     } catch {
-      // Storage unavailable: keep the collapsed default.
     }
   }, []);
   const low = hosts?.some((row) => row.resources && isHostLow(row.resources)) ?? false;
@@ -240,7 +234,6 @@ export function HostResourcesBar() {
           try {
             window.localStorage.setItem(COLLAPSED_STORAGE_KEY, String(!value));
           } catch {
-            // The preference still applies for this page load.
           }
           return !value;
         })}
