@@ -239,7 +239,7 @@ function sourceRef(ctx: AgentToolContext): SessionOriginRef {
 }
 
 function sessionOrigin(
-  ctx: AgentToolContext,
+  from: SessionOriginRef,
   tool: "send_to_session" | "new_session",
   delivery: "prompt" | "steer" | "followUp",
 ): MessageOrigin {
@@ -247,7 +247,7 @@ function sessionOrigin(
     v: 1,
     kind: "session",
     sentAt: new Date().toISOString(),
-    session: { ...sourceRef(ctx), tool, delivery },
+    session: { ...from, tool, delivery },
   };
 }
 
@@ -385,7 +385,8 @@ export async function executeAgentTool(
     const requestedHost = optionalString(record, "host");
     const host = resolveHost(ops.listHosts(), requestedHost ?? ctx.sourceHostId);
     if (shareWorkspace && host.id !== ctx.sourceHostId) throw new Error("shareWorkspace requires the calling session's host.");
-    const origin = prompt ? sessionOrigin(ctx, "new_session", "prompt") : undefined;
+    const from = sourceRef(ctx);
+    const origin = prompt ? sessionOrigin(from, "new_session", "prompt") : undefined;
     let declined = false;
     let declinedHost: AgentToolHost | undefined;
     let created: AgentToolCreateSessionResult;
@@ -404,7 +405,7 @@ export async function executeAgentTool(
         if (startsUnasked(target, ctx.sourceHostId)) return true;
         const allowed = await ctx.confirm(`Start a session on ${target.label} in ${cwd}?`, {
           kind: "new_session",
-          from: sourceRef(ctx),
+          from,
           host: { id: target.id, label: target.label },
           cwd,
           name: name ?? null,
@@ -429,15 +430,16 @@ export async function executeAgentTool(
   }
 
   // send_to_session
-  ctx.guard.checkRate(ctx.sourceSessionId);
+  const from = sourceRef(ctx);
+  ctx.guard.checkRate(from.id);
   const sessionId = parseSessionId(requiredString(record, "sessionId"));
-  if (sessionId === ctx.sourceSessionId) {
+  if (sessionId === from.id) {
     throw new Error("Agent tool \"send_to_session\" cannot target the calling session itself.");
   }
   const message = requiredString(record, "message");
   checkMessageLength(message, "message");
   const { wait, waitTimeoutMs } = parseWait(record);
-  const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId);
+  const depth = ctx.guard.checkChainDepth(from.id);
   const sessions = await ops.listSessions();
   const targetSession = sessions.find((session) => session.id === sessionId);
   const hosts = ops.listHosts();
@@ -459,7 +461,7 @@ export async function executeAgentTool(
       `Send a message from a session on ${sourceLabel} to session ${sessionId} on ${targetHost?.label ?? targetHostId}?`,
       {
         kind: "send_to_session",
-        from: sourceRef(ctx),
+        from,
         to: targetRef,
         message,
       },
@@ -476,7 +478,7 @@ export async function executeAgentTool(
     sessionId,
     clientMessageId: randomUUID(),
     attribute: (delivery) => {
-      const origin = sessionOrigin(ctx, "send_to_session", delivery);
+      const origin = sessionOrigin(from, "send_to_session", delivery);
       return { message: `${formatSessionOriginHeader(origin)}\n\n${message}`, origin };
     },
     wait,

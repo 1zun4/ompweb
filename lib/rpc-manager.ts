@@ -730,6 +730,10 @@ export class AgentSessionWrapper {
       || this.pendingUiRequests.size > 0 || this.pendingHostTools.size > 0 || this.pendingHostUris.size > 0);
   }
 
+  isRunningShellOnly(): boolean {
+    return this.bashRunning && !this.streaming;
+  }
+
   isAwaitingInput(): boolean {
     return this.pendingUiRequests.size > 0;
   }
@@ -2146,30 +2150,28 @@ export class AgentSessionWrapper {
    * A follow_up sent to a running target needs two ends: the running
    * turn ends first, then the queued message's own turn ends.
    */
-  waitForTurnEnd(timeoutMs: number, terminalEndsNeeded = 1): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      let done = false;
-      let endsSeen = 0;
-      const timer = setTimeout(() => finish(new Error("Timed out waiting for the target session's response.")), timeoutMs);
-      timer.unref?.();
-      const detach = this.onEvent((event) => {
-        if (event.type === "agent_end" && event.isTerminal === false) return;
-        if (event.type === "agent_end" || event.type === "prompt_result") {
-          endsSeen += 1;
-          if (endsSeen >= terminalEndsNeeded) finish(null);
-        } else if (event.type === "prompt_error") {
-          finish(new Error(typeof event.errorMessage === "string" ? event.errorMessage : "Target session turn failed."));
-        }
-      }, { internal: true });
-      const finish = (error: Error | null) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        detach();
-        if (error) reject(error);
-        else resolve();
-      };
-    });
+  waitForTurnEnd(timeoutMs: number, terminalEndsNeeded = 1) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    let done = false;
+    const finish = (error?: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      detach();
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error("Timed out waiting for the target session's response.")), timeoutMs);
+    timer.unref?.();
+    const detach = this.onEvent((event) => {
+      if (event.type === "agent_end" && event.isTerminal === false) return;
+      if (event.type === "agent_end" || event.type === "prompt_result") {
+        if (--terminalEndsNeeded === 0) finish();
+      } else if (event.type === "prompt_error") {
+        finish(new Error(typeof event.errorMessage === "string" ? event.errorMessage : "Target session turn failed."));
+      }
+    }, { internal: true });
+    return { promise, cancel: () => finish() };
   }
 
   /**
@@ -2849,7 +2851,7 @@ export class AgentSessionWrapper {
         // optimistic turn and lost the message). Degrade into omp's own
         // follow-up queue instead: omp keeps owning the chips and delivers the
         // message once the shell command releases the session.
-        if (this.bashRunning && !this.streaming) return await this.queueWhileShellRunning(command, correlationKey);
+        if (this.isRunningShellOnly()) return await this.queueWhileShellRunning(command, correlationKey);
         const streamingBehavior = command.streamingBehavior as "steer" | "followUp" | undefined;
         if (!streamingBehavior) {
           this.responseObserved = false;
@@ -2921,7 +2923,7 @@ export class AgentSessionWrapper {
         // `steer` has the same collision while a `!!` shell command runs — and
         // there is no live turn to steer anyway, so it joins the follow-up
         // queue like a prompt would.
-        if (type === "steer" && this.bashRunning && !this.streaming) return await this.queueWhileShellRunning(command, correlationKey);
+        if (type === "steer" && this.isRunningShellOnly()) return await this.queueWhileShellRunning(command, correlationKey);
         await this.sendNativeMessageCommand({
           type,
           message: command.message as string,
@@ -3772,19 +3774,23 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
       }
       const target = wrapper;
       // A steer would interrupt the target's open ask: it goes as a follow-up, which the result reports.
-      let delivery: AgentToolDeliverResult["delivery"] = "prompt";
-      const send = async () => {
-        delivery = !target.isRunning() ? "prompt" : target.isAwaitingAsk() ? "followUp" : "steer";
-        const waiter = input.wait ? target.waitForTurnEnd(input.waitTimeoutMs, delivery === "followUp" ? 2 : 1) : null;
+      const awaitingAsk = target.isAwaitingAsk();
+      const delivery = awaitingAsk || target.isRunningShellOnly() ? "followUp" : target.isRunning() ? "steer" : "prompt";
+      const send = () => {
         const { message, origin } = input.attribute(delivery);
-        await target.send({ type: DELIVERY_COMMAND[delivery], message, clientMessageId: input.clientMessageId }, { origin });
-        return { waiter }; // Boxed: the lease ends at delivery, not at the turn's end.
+        return target.send({ type: DELIVERY_COMMAND[delivery], message, clientMessageId: input.clientMessageId }, { origin });
       };
-      const { waiter } = cold ? await wrapper.withPendingCommand(send, true) : await send();
-      if (!input.wait || !waiter) {
+      const dispatch = () => cold ? target.withPendingCommand(send, true) : send();
+      if (!input.wait) {
+        await dispatch();
         return { accepted: true, targetSessionId: input.sessionId, delivery, waited: false, responseText: null };
       }
-      await waiter;
+      const waiter = target.waitForTurnEnd(input.waitTimeoutMs, awaitingAsk ? 2 : 1);
+      try {
+        await Promise.all([dispatch(), waiter.promise]);
+      } finally {
+        waiter.cancel();
+      }
       const last = (await wrapper.send({ type: "get_last_assistant_text" })) as { text?: unknown } | null;
       return {
         accepted: true,
