@@ -157,6 +157,7 @@ export async function runHeadless(session: AgentSession, host: SessionHostContex
 		onShutdown: () => void exit(),
 	});
 	channel.release();
+	session.scheduledPrompts.start();
 	await reading.catch(err => logger.warn("headless omp: stdin failed", { error: String(err) }));
 	await exit();
 }

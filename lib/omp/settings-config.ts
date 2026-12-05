@@ -24,6 +24,7 @@ export type NativeSettings = {
     modelFallback?: boolean;
     fallbackRevertPolicy?: "cooldown-expiry" | "never";
     fallbackChains?: Record<string, string[]>;
+    continueAfterUsageReset?: boolean;
   };
   compaction?: { enabled?: boolean; midTurnEnabled?: boolean; methodOrder?: CompactionMethod[]; autoContinue?: boolean; keepRecentTokens?: number };
   memory?: { backend?: "off" | "local" | "mnemopi" | "hindsight" };
@@ -176,6 +177,7 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
         ...(typeof retry.modelFallback === "boolean" ? { modelFallback: retry.modelFallback } : {}),
         ...(FALLBACK_REVERT_POLICIES.has(retry.fallbackRevertPolicy as string) ? { fallbackRevertPolicy: retry.fallbackRevertPolicy as "cooldown-expiry" | "never" } : {}),
         ...(Object.keys(fallbackChains).length ? { fallbackChains } : {}),
+        ...(typeof retry.continueAfterUsageReset === "boolean" ? { continueAfterUsageReset: retry.continueAfterUsageReset } : {}),
       } } : {}),
       ...(Object.keys(compaction).length || methodOrder ? { compaction: {
         ...(typeof compaction.enabled === "boolean" ? { enabled: compaction.enabled } : {}),
@@ -215,7 +217,7 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
  */
 const SECTION_KEYS: Record<string, readonly string[]> = {
   advisor: ["enabled", "subagents", "syncBacklog", "immuneTurns"],
-  retry: ["enabled", "maxRetries", "modelFallback", "fallbackRevertPolicy", "fallbackChains"],
+  retry: ["enabled", "maxRetries", "modelFallback", "fallbackRevertPolicy", "fallbackChains", "continueAfterUsageReset"],
   compaction: ["enabled", "midTurnEnabled", "methodOrder", "autoContinue", "keepRecentTokens"],
   memory: ["backend"],
   autolearn: ["enabled", "autoContinue", "minToolCalls"],
@@ -284,6 +286,7 @@ export function writeNativeSettings(settings: NativeSettings): void {
     "advisor.subagents": settings.advisor?.subagents,
     "retry.enabled": settings.retry?.enabled,
     "retry.modelFallback": settings.retry?.modelFallback,
+    "retry.continueAfterUsageReset": settings.retry?.continueAfterUsageReset,
     "compaction.enabled": settings.compaction?.enabled,
     "compaction.midTurnEnabled": settings.compaction?.midTurnEnabled,
     "compaction.autoContinue": settings.compaction?.autoContinue,

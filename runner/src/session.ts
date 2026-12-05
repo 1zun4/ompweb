@@ -5,6 +5,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import { HostChannel } from "./channel";
 import { isHeadless } from "./headless";
+import { watchUsageResets } from "./usage-reset";
 
 /**
  * omp's session factory, plus the `ompweb host` channel: the host receives the session's events
@@ -14,11 +15,16 @@ import { isHeadless } from "./headless";
 export async function createHostedAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	// A non-interactive launch throws when a resumed session's model cannot be restored; ompweb instead
 	// opens it on the default model, or none, so a logged-out user can still open old sessions and log in from them.
-	if (isHeadless()) return createAgentSession({ ...options, allowSessionModelFallback: true });
+	if (isHeadless()) {
+		const result = await createAgentSession({ ...options, allowSessionModelFallback: true });
+		watchUsageResets(result.session);
+		return result;
+	}
 	const result = await createAgentSession(options);
 	// Only the TUI is a session the web may drive; `-p`, json and acp runs leave `hasUI` unset (rpc modes never reach here).
 	if (!options.hasUI) return result;
 	const channel = await HostChannel.connect(result.session, result.subagentEventBus);
+	watchUsageResets(result.session);
 	return {
 		...result,
 		setToolUIContext: (ui, hasUI) => result.setToolUIContext(channel.wrapUi(ui), hasUI),

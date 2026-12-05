@@ -8,6 +8,7 @@ import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import type { CommandTable, FrameTable } from "./types";
 import { queuedMessageOrigins } from "../correlation";
+import { scheduledPromptInfo } from "../usage-reset";
 
 // shortcut: RPC's get_state first awaits its goal controller and counts a scheduled goal turn as unsettled;
 // that controller is RPC transport state, so add it here when the runner ports goals.
@@ -43,6 +44,7 @@ export function sessionState(session: AgentSession) {
 		slowModeEnabled: session.isSlowModeEnabled(),
 		slowModeScope: session.getSlowModeScope(),
 		usageLimit: session.getUsageLimitState(),
+		scheduledPrompts: scheduledPromptInfo(session),
 		messageCount: session.messages.length,
 		systemPrompt: session.systemPrompt,
 		dumpTools: session.agent.state.tools.map(tool => ({

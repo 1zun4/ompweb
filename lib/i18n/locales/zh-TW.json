@@ -2126,5 +2126,16 @@
   "modelsConfig.accountApiKey": "API 金鑰",
   "modelsConfig.disconnectAccount": "中斷連線 {label}",
   "modelsConfig.disconnectAccountTitle": "中斷帳號連線？",
-  "modelsConfig.disconnectAccountBody": "omp 將刪除 {label} 的已儲存憑證。此供應商的其他帳號仍會維持連線。"
+  "modelsConfig.disconnectAccountBody": "omp 將刪除 {label} 的已儲存憑證。此供應商的其他帳號仍會維持連線。",
+  "chatInput.scheduledPrompt.usageReset": "已達使用上限 · 將於 {time} 自動繼續",
+  "chatInput.scheduledPrompt.plain": "已排定在 {time} 傳送提示",
+  "chatInput.scheduledPrompt.attempt": "（第 {attempt}/{maxAttempts} 次）",
+  "chatInput.scheduledPrompt.continueNow": "立即繼續",
+  "chatInput.scheduledPrompt.sendNow": "立即傳送",
+  "chatInput.scheduledPrompt.cancel": "取消",
+  "sessionSidebar.continuesAt": "將於 {time} 自動繼續",
+  "sessionSidebar.scheduledPromptAt": "已排定在 {time} 傳送提示",
+  "messageView.usageResetContinued": "使用上限已重設 · 已自動繼續",
+  "settingsConfig.continueAfterUsageReset": "使用上限重設後自動繼續",
+  "settingsConfig.continueAfterUsageResetDesc": "當一輪因使用上限停止時，在上限重設後傳送繼續訊息。"
 }

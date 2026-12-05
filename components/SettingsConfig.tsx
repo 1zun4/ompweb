@@ -79,7 +79,7 @@ type NativeSettings = {
   autolearn?: { enabled?: boolean; autoContinue?: boolean; minToolCalls?: number };
   mnemopi?: { scoping?: "global" | "per-project" | "per-project-tagged"; autoRecall?: boolean; autoRetain?: boolean; noEmbeddings?: boolean };
   mcp?: { enableProjectConfig?: boolean; renderMarkdownResults?: boolean; notifications?: boolean; notificationDebounceMs?: number };
-  retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean };
+  retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean; continueAfterUsageReset?: boolean };
 };
 
 const nativeSelectStyle = {
@@ -191,6 +191,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "automatic-retry", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.retryToggle", descKey: "settingsConfig.retryToggleDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Automatic Retry", fallbackDesc: "Retry failed turns automatically.", scope: "Native OMP" },
   { id: "max-attempts", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.maxAttempts", descKey: "settingsConfig.maxAttemptsDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Max Attempts", fallbackDesc: "Retry limit before giving up.", scope: "Native OMP" },
   { id: "model-fallback", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.modelFallback", descKey: "settingsConfig.modelFallbackDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Model Fallback", fallbackDesc: "Fall back to alternative model when retries exhaust.", scope: "Native OMP" },
+  { id: "continue-after-usage-reset", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.continueAfterUsageReset", descKey: "settingsConfig.continueAfterUsageResetDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Continue automatically when a usage limit resets", fallbackDesc: "When a turn stops on a usage limit, send a continuation message once the limit resets.", scope: "Native OMP" },
   // Agents
   { id: "agent-roster", tab: "agents", sectionKey: "settingsConfig.agentsTitle", labelKey: "settingsTabs.agents.label", descKey: "settingsTabs.agents.description", fallbackSection: "Agents", fallbackLabel: "Agent roster", fallbackDesc: "Browse enabled agents filtered by name and source.", scope: "Native OMP" },
   { id: "agent-model", tab: "agents", sectionKey: "settingsConfig.agentsTitle", labelKey: "agentsConfig.modelRoles", descKey: "modelsConfig.modelRolesDesc", fallbackSection: "Agents", fallbackLabel: "Agent model", fallbackDesc: "Model mapping and reasoning effort per agent role.", scope: "Native OMP" },
@@ -1875,6 +1876,12 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                       <ToggleSwitch
                         checked={nativeSettings?.retry?.modelFallback ?? false}
                         onChange={(checked) => patchSection("retry", { modelFallback: checked })}
+                      />
+                    </NativeSetting>
+                    <NativeSetting searchId="continue-after-usage-reset" label={t("settingsConfig.continueAfterUsageReset")} description={t("settingsConfig.continueAfterUsageResetDesc")} scope="Native OMP">
+                      <ToggleSwitch
+                        checked={nativeSettings?.retry?.continueAfterUsageReset ?? true}
+                        onChange={(checked) => patchSection("retry", { continueAfterUsageReset: checked })}
                       />
                     </NativeSetting>
                   </div>

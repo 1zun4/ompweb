@@ -2082,5 +2082,16 @@
   "modelsConfig.accountApiKey": "API 密钥",
   "modelsConfig.disconnectAccount": "断开 {label}",
   "modelsConfig.disconnectAccountTitle": "断开账户？",
-  "modelsConfig.disconnectAccountBody": "omp 将删除 {label} 的已存储凭据。此提供商的其他账户保持连接。"
+  "modelsConfig.disconnectAccountBody": "omp 将删除 {label} 的已存储凭据。此提供商的其他账户保持连接。",
+  "chatInput.scheduledPrompt.usageReset": "已达使用上限 · 将于 {time} 自动继续",
+  "chatInput.scheduledPrompt.plain": "已计划在 {time} 发送提示",
+  "chatInput.scheduledPrompt.attempt": "（第 {attempt}/{maxAttempts} 次）",
+  "chatInput.scheduledPrompt.continueNow": "立即继续",
+  "chatInput.scheduledPrompt.sendNow": "立即发送",
+  "chatInput.scheduledPrompt.cancel": "取消",
+  "sessionSidebar.continuesAt": "将于 {time} 自动继续",
+  "sessionSidebar.scheduledPromptAt": "已计划在 {time} 发送提示",
+  "messageView.usageResetContinued": "使用上限已重置 · 已自动继续",
+  "settingsConfig.continueAfterUsageReset": "使用上限重置后自动继续",
+  "settingsConfig.continueAfterUsageResetDesc": "当一轮因使用上限停止时，在上限重置后发送继续消息。"
 }

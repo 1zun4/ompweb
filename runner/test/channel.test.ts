@@ -68,7 +68,9 @@ describe("ompweb channel", () => {
 		expect(await host.command("prompt", { message: "hello" })).toMatchObject({ ok: true });
 		const end = await host.waitFor(frame => eventType(frame) === "agent_end");
 		// `available_commands_update` comes from an async subscription and may land first.
-		const types = host.frames.map(eventType).filter(type => type && type !== "available_commands_update");
+		const types = host.frames
+			.map(eventType)
+			.filter(type => type && type !== "available_commands_update" && type !== "scheduled_prompts_update");
 		expect(types[0]).toBe("agent_start");
 		expect(types).toContain("message_end");
 		expect(JSON.stringify(end)).toContain("scripted reply");

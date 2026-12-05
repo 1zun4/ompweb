@@ -176,8 +176,8 @@ function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
 	return { status: "completed" };
 }
 
-function promptError(message: AssistantMessage): PromptError {
-	const errorId = AIError.classifyMessage({
+export function classifyRunError(message: AssistantMessage): number {
+	return AIError.classifyMessage({
 		api: message.api,
 		provider: message.provider,
 		model: message.model,
@@ -186,6 +186,10 @@ function promptError(message: AssistantMessage): PromptError {
 		errorClassificationMessage: message.errorClassificationMessage,
 		errorStatus: message.errorStatus,
 	});
+}
+
+function promptError(message: AssistantMessage): PromptError {
+	const errorId = classifyRunError(message);
 	const error: PromptError = {
 		message: message.errorMessage ? stripRawHttpRequestDiagnostics(message.errorMessage) : "Provider request failed",
 		provider: message.provider,

@@ -26,6 +26,7 @@ import { toWireEvent, type WireSessionEvent } from "@oh-my-pi/pi-coding-agent/se
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 import type { CommandContext, CommandTable } from "./commands/types";
 import { onClientQueueChange, stampClientMessageId } from "./correlation";
+import { scheduledPromptInfo } from "./usage-reset";
 
 type MessageUpdates = "full" | "delta";
 
@@ -180,6 +181,7 @@ export function subscribeHostEvents(session: AgentSession, send: CommandContext[
 	const emitCommands = async () => {
 		event({ type: "available_commands_update", commands: await buildAvailableSlashCommands(session) });
 	};
+	const emitScheduledPrompts = () => event({ type: "scheduled_prompts_update", prompts: scheduledPromptInfo(session) });
 	bridges.set(session, { forwarder, settle, emitCommands });
 
 	const unsubscribers = [
@@ -200,8 +202,10 @@ export function subscribeHostEvents(session: AgentSession, send: CommandContext[
 		session.sessionManager.onPersistenceNotice(notice =>
 			event({ type: "notice", level: "warning", message: formatPersistenceNotice(notice), source: "session-persistence" }),
 		),
+		session.scheduledPrompts.subscribe(emitScheduledPrompts),
 	];
 	void emitCommands();
+	emitScheduledPrompts();
 	return () => {
 		for (const unsubscribe of unsubscribers) unsubscribe();
 		bridges.delete(session);

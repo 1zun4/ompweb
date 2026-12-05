@@ -452,6 +452,18 @@ export const promptingCommands: CommandTable = {
 		session.abortBash();
 		return undefined;
 	},
+	async cancel_scheduled_prompt({ session }, args) {
+		if (!Number.isSafeInteger(args.id)) throw new Error("cancel_scheduled_prompt: id must be an integer");
+		return { cancelled: session.scheduledPrompts.cancel(args.id as number) };
+	},
+	async send_scheduled_prompt_now({ session }, args) {
+		if (!Number.isSafeInteger(args.id)) throw new Error("send_scheduled_prompt_now: id must be an integer");
+		const scheduler = session.scheduledPrompts;
+		const prompt = scheduler.prompts.find(candidate => candidate.id === args.id);
+		if (!prompt || !scheduler.cancel(prompt.id)) return { sent: false };
+		scheduler.add(prompt.text, Date.now());
+		return { sent: true };
+	},
 };
 
 export const promptingFrames: FrameTable = {};
