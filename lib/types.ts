@@ -239,7 +239,6 @@ export type AgentConfirmPayload =
       kind: "send_to_session";
       from: SessionOriginRef;
       to: SessionOriginRef | null;
-      delivery: "prompt" | "steer" | "followUp";
       message: string;
     }
   | {
