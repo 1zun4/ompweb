@@ -208,7 +208,6 @@ export type UpMessage =
   | { type: "stats"; seq: number; samples: LinkStatSample[]; invalid?: number }
   /** v8: a fresh resource sample; unsequenced and never retained for replay. */
   | { type: "capacity"; sample: HostCapacity }
-  /** The host's CPU, memory, swap and disk overview; unsequenced, never retained for replay. A hub that predates it skips the type. */
   | { type: "resources"; sample: HostResources }
   /** v10: the daemon's cluster configuration state, at link up, on each change and after each host.json reload, and
    * whether the configuration it holds is this link's server's (`owned`); unsequenced and never retained for replay,

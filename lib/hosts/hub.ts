@@ -2205,7 +2205,6 @@ export function lastUplinkAt(hostId: string): number | null {
 
 export interface HostResourcesRow { id: string; label: string; status: HostStatus; resources: HostResources | null; ageMs: number | null }
 
-/** Each host's latest resource report (`GET /api/hosts/resources`), this machine first; null without a fresh one. */
 export function hostResources(): HostResourcesRow[] {
   const now = performance.now();
   return hostsSnapshot().hosts.map((host) => {

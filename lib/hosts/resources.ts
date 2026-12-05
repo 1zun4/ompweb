@@ -1,4 +1,5 @@
-import { readFile, stat, statfs } from "node:fs/promises";
+import { type StatsFs } from "node:fs";
+import { readFile, statfs } from "node:fs/promises";
 import { arch, cpus, freemem, homedir, hostname, loadavg, platform, release, totalmem, uptime, type CpuInfo } from "node:os";
 import { parse, posix } from "node:path";
 import { resolveCgroupDirectories } from "./capacity";
@@ -56,13 +57,13 @@ async function linuxCgroupMemory(): Promise<{ limit: number; used: number } | nu
   }))));
 }
 
-async function disks(paths: string[]): Promise<HostDisk[]> {
+export async function disks(paths: string[], read: (path: string) => Promise<StatsFs> = statfs): Promise<HostDisk[]> {
   const seen = new Set<string>();
   const found: HostDisk[] = [];
   for (const path of paths) {
     try {
-      const [{ dev }, fs] = await Promise.all([stat(path), statfs(path)]);
-      const key = `${dev}`;
+      const fs = await read(path);
+      const key = `${fs.type}:${fs.bsize}:${fs.blocks}:${fs.bfree}:${fs.files}`;
       if (seen.has(key)) continue;
       seen.add(key);
       found.push({ path, totalBytes: fs.blocks * fs.bsize, availableBytes: fs.bavail * fs.bsize });
