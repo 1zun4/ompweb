@@ -79,6 +79,20 @@ describe("continue after a usage limit resets", () => {
 		expect((await next(isNotice, from)).message).toStartWith("Usage limit reached. Continuing automatically at ");
 	});
 
+	it("schedules the continuation when omp's usage preflight blocks the turn", async () => {
+		const resetAt = Date.now() + HOUR;
+		const { session, next } = await setup(resetAt, [
+			{
+				stopReason: "error",
+				errorMessage:
+					"Usage preflight blocked: usage depleted for openai-codex/gpt-6.2-astra:medium; reserve policy is fail-closed.",
+			},
+		]);
+		await session.prompt("do the work");
+		await next(isScheduled(1));
+		expect(session.scheduledPrompts.prompts[0]).toMatchObject({ text: USAGE_RESET_PROMPT, dueAt: resetAt + 30_000 });
+	});
+
 	it("drops the continuation when the user sends a message", async () => {
 		const { session, events, next } = await setup(Date.now() + HOUR, [USAGE_LIMIT, { content: ["done"] }]);
 		await session.prompt("do the work");

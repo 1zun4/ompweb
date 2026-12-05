@@ -105,7 +105,11 @@ export function watchUsageResets(
 		if (event.type !== "agent_end") return;
 		const last = event.messages.findLast(message => message.role === "assistant");
 		if (last?.role !== "assistant" || last.stopReason !== "error") return;
-		if (!AIError.is(classifyRunError(last), AIError.Flag.UsageLimit)) return;
+		if (
+			!AIError.is(classifyRunError(last), AIError.Flag.UsageLimit) &&
+			!last.errorMessage?.startsWith("Usage preflight blocked:")
+		)
+			return;
 		void schedule();
 	});
 }
