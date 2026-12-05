@@ -11,6 +11,7 @@ import { isValidSessionId } from "../session-file-references-core";
 import { appendTransportSamples, transportMetricsPath } from "../transport-metrics";
 import { isRecord } from "../type-guards";
 import type { HostCapacity } from "./capacity";
+import type { HostResources } from "./resource-types";
 import type { ArchivedSessionInfo, SessionInfo } from "../types";
 import { hasPlausibleNumbers } from "../usage-service";
 import type { CostQualityTier, UsageRecord } from "../usage-types";
@@ -153,6 +154,7 @@ interface Link {
   /** Shared lifecycle (v7) is advertised independently of the v8 pool extensions. */
   shared: boolean;
   capacity: CapacitySnapshot | null;
+  resources: { sample: HostResources; receivedAt: number } | null;
   /** v10: the daemon's last cluster configuration report (`config_state`, or a `clusterConfig` answer); null until one. */
   configState: ConfigState | null;
   /** v10: that report says the configuration the host holds is this server's (a non-member holding it gets `restore`). */
@@ -292,6 +294,7 @@ function linkFor(id: string): Link {
       hostVersion: null,
       shared: false,
       capacity: null,
+      resources: null,
       configState: null,
       configOwned: false,
       configOps: 0,
@@ -533,6 +536,7 @@ function failAllOps(link: Link, error: () => Error): void {
 function endSocket(link: Link): void {
   link.socket = null;
   link.capacity = null;
+  link.resources = null;
   recordDropped(link);
   // Upload bytes not sent yet go nowhere now: each upload resumes from the host's offset (uploadStart).
   link.sender.dropBlobs();
@@ -605,6 +609,7 @@ export function freezeHostLinks(): void {
   freezeMaintenance();
   for (const link of hub().links.values()) {
     link.capacity = null;
+    link.resources = null;
     recordDropped(link);
     link.socket?.close(LINK_CLOSE.goingAway, "omp-web is restarting");
   }
@@ -752,6 +757,7 @@ function openLink(link: Link, ws: LinkSocket, hello: Hello): void {
   const previous = link.socket;
   link.socket = ws;
   link.capacity = null;
+  link.resources = null;
   link.configState = null;
   link.configOwned = false;
   link.configReported = false;
@@ -974,6 +980,10 @@ function applyUp(link: Link, message: UpMessage | UnknownMessage, whole?: UpMess
   }
   if (message.type === "ping") return enqueue(link, encodeLine({ type: "pong" }));
   if (message.type === "pong" || message.type === "hello" || message.type === "ack") return;
+  if (message.type === "resources") {
+    link.resources = { sample: message.sample, receivedAt: performance.now() };
+    return;
+  }
   if (message.type === "capacity") {
     link.capacity = { sample: message.sample, receivedAt: performance.now() };
     return;
@@ -2172,6 +2182,19 @@ export function notifyHostsChange(): void {
 export function lastUplinkAt(hostId: string): number | null {
   const lastSeenAt = hub().links.get(hostId)?.lastSeenAt;
   return lastSeenAt ? Date.parse(lastSeenAt) : null;
+}
+
+export interface HostResourcesRow { id: string; label: string; status: HostStatus; resources: HostResources | null; ageMs: number | null }
+
+/** Each host's latest resource report (`GET /api/hosts/resources`), this machine first; null without a fresh one. */
+export function hostResources(): HostResourcesRow[] {
+  const now = performance.now();
+  return hostsSnapshot().hosts.map((host) => {
+    const report = hub().links.get(host.id)?.resources;
+    const ageMs = report ? Math.round(now - report.receivedAt) : null;
+    const fresh = report && ageMs !== null && ageMs < 60_000;
+    return { id: host.id, label: host.label, status: host.status, resources: fresh ? report.sample : null, ageMs: fresh ? ageMs : null };
+  });
 }
 
 /** Link telemetry is internal scheduling state; reading it never creates a link or broadcasts a change. */
