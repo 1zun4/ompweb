@@ -26,7 +26,7 @@ function limitTone(percent: number, limit: number | undefined): string {
   return usageTone(limit ? (percent / limit) * 100 : percent);
 }
 
-function Bar({ percent, limit, tone }: { percent: number; limit?: number; tone: string }) {
+export function Bar({ percent, limit, tone }: { percent: number; limit?: number; tone: string }) {
   return (
     <span style={{ position: "relative", flex: 1, minWidth: 14, height: 3, borderRadius: 2, background: "var(--border)" }}>
       <span style={{ position: "absolute", inset: 0, width: `${Math.min(100, Math.max(0, percent))}%`, background: tone, borderRadius: 2 }} />

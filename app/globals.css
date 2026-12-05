@@ -5270,3 +5270,50 @@ html[data-touch-targets="accessible"] :is(.extension-choice, .extension-field) {
 .session-search-match:hover:not(:disabled) {
   background: var(--bg-hover);
 }
+
+.host-resources-host {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 6px;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease-out-warm);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .host-resources-host:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.host-resources-meters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.host-resources-row {
+  display: grid;
+  grid-template-columns: 9.5em minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.host-resources-dialog {
+  container-type: inline-size;
+}
+
+@container (max-width: 380px) {
+  .host-resources-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}
