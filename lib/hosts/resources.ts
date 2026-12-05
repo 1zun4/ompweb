@@ -1,8 +1,8 @@
 import { type StatsFs } from "node:fs";
-import { readFile, statfs } from "node:fs/promises";
+import { readFile, realpath, stat, statfs } from "node:fs/promises";
 import { arch, cpus, freemem, homedir, hostname, loadavg, platform, release, totalmem, uptime, type CpuInfo } from "node:os";
 import { parse, posix } from "node:path";
-import { resolveCgroupDirectories } from "./capacity";
+import { mountPath, resolveCgroupDirectories } from "./capacity";
 import { getAgentDir } from "../omp/paths";
 import { MAX_HOST_DISKS, type HostDisk, type HostResources } from "./resource-types";
 
@@ -57,13 +57,34 @@ async function linuxCgroupMemory(): Promise<{ limit: number; used: number } | nu
   }))));
 }
 
-export async function disks(paths: string[], read: (path: string) => Promise<StatsFs> = statfs): Promise<HostDisk[]> {
+export function mountDevice(path: string, mountInfo: string): string | null {
+  let best: { point: string; device: string } | null = null;
+  for (const line of mountInfo.split("\n")) {
+    const fields = line.split(" - ")[0].split(" ");
+    if (fields.length < 5) continue;
+    const point = mountPath(fields[4]);
+    if (point !== "/" && path !== point && !path.startsWith(`${point}/`)) continue;
+    if (!best || point.length >= best.point.length) best = { point, device: fields[2] };
+  }
+  return best?.device ?? null;
+}
+
+async function filesystemId(path: string): Promise<string> {
+  const real = await realpath(path);
+  const mountInfo = process.platform === "linux" ? await optional("/proc/self/mountinfo") : undefined;
+  return (mountInfo && mountDevice(real, mountInfo)) || String((await stat(real)).dev);
+}
+
+export async function disks(
+  paths: string[],
+  read: (path: string) => Promise<StatsFs> = statfs,
+  identify: (path: string) => Promise<string> = filesystemId,
+): Promise<HostDisk[]> {
   const seen = new Set<string>();
   const found: HostDisk[] = [];
   for (const path of paths) {
     try {
-      const fs = await read(path);
-      const key = `${fs.type}:${fs.bsize}:${fs.blocks}:${fs.bfree}:${fs.files}`;
+      const [key, fs] = await Promise.all([identify(path), read(path)]);
       if (seen.has(key)) continue;
       seen.add(key);
       found.push({ path, totalBytes: fs.blocks * fs.bsize, availableBytes: fs.bavail * fs.bsize });
