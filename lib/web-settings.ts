@@ -22,6 +22,8 @@ export interface WebServerSettings {
    * or SSE reconnect).
    */
   agentToolsEnabled: boolean;
+  /** send_to_session from a session on another host reaches its target without asking the user each time. */
+  agentMessagesUnasked: boolean;
   /** The GitHub agent tools may post and resolve threads as the server's `gh` account without asking the user each time. */
   githubWritesUnasked: boolean;
   /** Per-operation approval policy for GitHub Actions mutations. */
@@ -45,6 +47,7 @@ export interface WebServerSettings {
 const DEFAULTS: WebServerSettings = {
   autoResumeSessions: false,
   agentToolsEnabled: false,
+  agentMessagesUnasked: false,
   githubWritesUnasked: false,
   githubActionsPermissions: { dispatch: "ask", cancel: "ask", rerun: "ask" },
   agentEnv: {},
@@ -100,6 +103,7 @@ function normalizeSettings(raw: Record<string, unknown>): WebServerSettings {
   return {
     autoResumeSessions: raw.autoResumeSessions === true,
     agentToolsEnabled: raw.agentToolsEnabled === true,
+    agentMessagesUnasked: raw.agentMessagesUnasked === true,
     githubWritesUnasked: raw.githubWritesUnasked === true,
     githubActionsPermissions: readGithubActionsPermissions(raw.githubActionsPermissions),
     agentEnv: readStringRecord(raw.agentEnv),
@@ -156,6 +160,10 @@ export function loadWebServerSettings(): WebServerSettings {
 /** Fresh permission gates for shared-agent-dir decisions; neither reader touches the process cache. */
 export function readAgentToolsEnabledFromDisk(): boolean {
   return freshSettingsRecord()?.agentToolsEnabled === true;
+}
+
+export function readAgentMessagesUnaskedFromDisk(): boolean {
+  return freshSettingsRecord()?.agentMessagesUnasked === true;
 }
 
 export function readGithubWritesUnaskedFromDisk(): boolean {

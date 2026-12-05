@@ -10,7 +10,7 @@ import type { RpcTransport } from "./omp/rpc-transport";
 import { SubagentStreamLimiter } from "./subagent-stream";
 import { cacheSessionPath } from "./session-reader";
 import { allowFileRoot } from "./file-access";
-import { loadWebServerSettings } from "./web-settings";
+import { loadWebServerSettings, readAgentMessagesUnaskedFromDisk } from "./web-settings";
 import {
   AGENT_TOOL_DEFINITIONS,
   AGENT_TOOL_NAMES,
@@ -3695,6 +3695,8 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
     },
 
     listHosts: hosts,
+
+    messagesUnasked: readAgentMessagesUnaskedFromDisk,
 
     async createSession(input, authorize) {
       const authorizeHost = (host: Host) => {
