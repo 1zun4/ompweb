@@ -147,6 +147,8 @@ export interface AgentToolSessionOps {
   deliver(input: AgentToolDeliverInput): Promise<AgentToolDeliverResult>;
   /** The host a session lives on; null when no host has it. */
   sessionHostId(sessionId: string): Promise<string | null>;
+  /** The `agentMessagesUnasked` setting. */
+  messagesUnasked(): boolean;
   /** The GitHub tools' `gh` runner, host list and write setting. */
   github: GithubToolOps;
 }
@@ -451,7 +453,7 @@ export async function executeAgentTool(
   } : null;
   // A remote agent reaching a session on another machine asks first, as new_session does.
   if (ctx.sourceHostId !== "local" && targetHostId !== ctx.sourceHostId
-    && !(targetHost && startsUnasked(targetHost, ctx.sourceHostId))) {
+    && !(targetHost && startsUnasked(targetHost, ctx.sourceHostId)) && !ops.messagesUnasked()) {
     const sourceLabel = hosts.find((host) => host.id === ctx.sourceHostId)?.label ?? ctx.sourceHostLabel;
     const allowed = await ctx.confirm(
       `Send a message from a session on ${sourceLabel} to session ${sessionId} on ${targetHost?.label ?? targetHostId}?`,

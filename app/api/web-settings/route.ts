@@ -53,6 +53,13 @@ export async function PUT(req: Request) {
     patch.agentToolsEnabled = payload.agentToolsEnabled;
   }
 
+  if (payload.agentMessagesUnasked !== undefined) {
+    if (typeof payload.agentMessagesUnasked !== "boolean") {
+      return Response.json({ error: "agentMessagesUnasked must be a boolean", code: "invalid_settings" }, { status: 400 });
+    }
+    patch.agentMessagesUnasked = payload.agentMessagesUnasked;
+  }
+
   if (payload.githubWritesUnasked !== undefined) {
     if (typeof payload.githubWritesUnasked !== "boolean") {
       return Response.json({ error: "githubWritesUnasked must be a boolean", code: "invalid_settings" }, { status: 400 });

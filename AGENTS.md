@@ -757,9 +757,10 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   a server-owned `confirm` through the normal extension-UI path
   (`confirmFromServer`). Local callers never ask for this machine. A remote
   caller asks before any other host unless that host allows agent starts, and
-  always before this machine, for `new_session` and `send_to_session` alike.
-  `send_to_session` picks the delivery from the target's state: a prompt when
-  it is idle, a steer while it runs.
+  always before this machine, for `new_session` and `send_to_session` alike;
+  `agentMessagesUnasked` (Settings → System) turns that off for
+  `send_to_session`. `send_to_session` picks the delivery from the target's
+  state: a prompt when it is idle, a steer while it runs.
 - **Message origin.** Messages created by `send_to_session`, a `new_session`
   first prompt, or the GitHub watcher remain native user messages for model
   authority, but carry server-authored `origin` metadata. The runner stores it

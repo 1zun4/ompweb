@@ -207,6 +207,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   // Windows Background Service & System Tray
   { id: "auto-resume-sessions", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.autoResumeSessions", descKey: "settingsConfig.autoResumeSessionsDesc", fallbackSection: "System", fallbackLabel: "Resume running sessions after a restart", fallbackDesc: "When omp-web restarts while agents are working, restart those sessions and tell each agent: \"Session interrupted and resumed. Continue as you would have done without the interruption.\" Work in progress at the moment of the restart, such as a running command, is lost." },
   { id: "agent-tools-cross-session", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentTools", descKey: "settingsConfig.agentToolsDesc", fallbackSection: "System", fallbackLabel: "Agent tools (cross-session)", fallbackDesc: "Allow cross-session tools and GitHub tools for watching and reading issues and pull requests, writing comments and threads, and managing Actions workflow runs. Requires the GitHub CLI (gh) installed and logged in on this server." },
+  { id: "agent-messages-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentMessagesUnasked", descKey: "settingsConfig.agentMessagesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent messages from other hosts without asking", fallbackDesc: "Let sessions on another host send messages with send_to_session to sessions on this machine, or on a host that does not allow agent starts, without a confirmation each time. Off: each such message asks in the sending session first." },
   { id: "github-writes-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubWritesUnasked", descKey: "settingsConfig.githubWritesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent GitHub writes without asking", fallbackDesc: "Let agents post comments, reply in review threads and resolve threads through this server's gh login without a confirmation each time. Off: each of those comment and thread writes asks in the session first." },
   { id: "github-actions-dispatch", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsDispatch", descKey: "settingsConfig.githubActionsDispatchDesc", fallbackSection: "System", fallbackLabel: "Dispatch workflows", fallbackDesc: "Choose whether agents may start GitHub Actions workflows." },
   { id: "github-actions-cancel", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsCancel", descKey: "settingsConfig.githubActionsCancelDesc", fallbackSection: "System", fallbackLabel: "Cancel workflow runs", fallbackDesc: "Choose whether agents may cancel running GitHub Actions workflows." },
@@ -366,7 +367,7 @@ function AgentToolsSetting() {
   );
 }
 
-function GithubWritesSetting() {
+function UnaskedSetting({ name, searchId }: { name: "agentMessagesUnasked" | "githubWritesUnasked"; searchId: string }) {
   const { t } = useI18n();
   // null until loaded, and after a failed load: showing "off" there could hide writes the server allows.
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -376,12 +377,12 @@ function GithubWritesSetting() {
     try {
       const res = await fetch("/api/web-settings");
       if (!res.ok) return null;
-      const data: { githubWritesUnasked?: boolean } = await res.json();
-      return typeof data.githubWritesUnasked === "boolean" ? data.githubWritesUnasked : null;
+      const value = ((await res.json()) as Partial<Record<typeof name, unknown>>)[name];
+      return typeof value === "boolean" ? value : null;
     } catch {
       return null;
     }
-  }, []);
+  }, [name]);
   useEffect(() => {
     let alive = true;
     void load().then((value) => { if (alive) setEnabled(value); });
@@ -394,19 +395,19 @@ function GithubWritesSetting() {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ githubWritesUnasked: next }),
+        body: JSON.stringify({ [name]: next }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     } catch (error) {
       setEnabled(null);
-      toast.error(t("settingsConfig.githubWritesUnaskedSaveFailed"), error instanceof Error ? error.message : String(error));
+      toast.error(t(`settingsConfig.${name}SaveFailed`), error instanceof Error ? error.message : String(error));
       setEnabled(await load());
     } finally {
       setSaving(false);
     }
   };
   return (
-    <NativeSetting searchId="github-writes-unasked" label={t("settingsConfig.githubWritesUnasked")} description={t("settingsConfig.githubWritesUnaskedDesc")}>
+    <NativeSetting searchId={searchId} label={t(`settingsConfig.${name}`)} description={t(`settingsConfig.${name}Desc`)}>
       <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
@@ -1993,7 +1994,9 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
 
                 <AgentToolsSetting />
 
-                <GithubWritesSetting />
+                <UnaskedSetting name="agentMessagesUnasked" searchId="agent-messages-unasked" />
+
+                <UnaskedSetting name="githubWritesUnasked" searchId="github-writes-unasked" />
 
                 <GithubActionsPermissionsSetting />
 
