@@ -12,7 +12,7 @@ import type {
 } from "@/lib/types";
 import type { EventStream } from "@/lib/event-stream";
 import type { ThinkingModelMeta } from "@/lib/thinking-levels";
-import type { QueuedMessages, RpcAvailableSlashCommand, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
+import type { QueuedMessages, RpcAvailableSlashCommand, ScheduledPromptInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
 import type {
   SubagentHistoryEntry,
   SubagentInfo,
@@ -184,6 +184,7 @@ export type AgentStateResponse = {
   slowModeEnabled?: boolean;
   slowModeScope?: SlowModeScope;
   usageLimit?: UsageLimitState;
+  scheduledPrompts?: ScheduledPromptInfo[];
   autoRetryEnabled?: boolean;
   interruptMode?: "immediate" | "wait";
   autoCompactionEnabled?: boolean;

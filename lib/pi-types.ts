@@ -15,6 +15,8 @@ export type UsageLimitState =
   | { stage: "low_priority"; resetsAtSec: number; allowanceLeftPercent?: number }
   | { stage: "wrap_up"; resetsAtSec?: number; extraUsage: boolean };
 
+export type ScheduledPromptInfo = { id: number; text: string; dueAt: number; usageReset?: { attempt: number; maxAttempts: number } };
+
 export type SlowModeScope = "session" | "global";
 
 export interface ModelLike {
@@ -116,6 +118,7 @@ export interface RpcSessionState {
   slowModeScope?: SlowModeScope;
   /** Structured provider usage-limit state; absent outside wrap-up and low priority. */
   usageLimit?: UsageLimitState;
+  scheduledPrompts?: ScheduledPromptInfo[];
   /** omp's reported output throughput; null/undefined when not generating. */
   tokensPerSecond?: number | null;
 }
@@ -155,6 +158,7 @@ export interface WebSessionState {
   slowModeEnabled: boolean;
   slowModeScope?: SlowModeScope;
   usageLimit?: UsageLimitState;
+  scheduledPrompts?: ScheduledPromptInfo[];
   autoRetryEnabled?: boolean;
   tokensPerSecond?: number | null;
   todoPhases: TodoPhase[];

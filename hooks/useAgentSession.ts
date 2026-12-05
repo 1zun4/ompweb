@@ -44,7 +44,7 @@ import { toast } from "@/components/ui/toast";
 import { expandWebSlashCommand } from "@/lib/web-slash-commands";
 import { validateOutgoingPrompt } from "@/lib/image-attachments";
 import { createActiveGoal, parseActiveGoal, type ActiveGoal, type ActivePlan } from "@/lib/web-mode-state";
-import type { HostToolDefinition, HostUriSchemeDefinition, RpcAvailableSlashCommand, SessionStatsInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
+import type { HostToolDefinition, HostUriSchemeDefinition, RpcAvailableSlashCommand, ScheduledPromptInfo, SessionStatsInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
 import { isRecord } from "@/lib/type-guards";
 import { subscribeSessionsChanged } from "@/lib/session-change-bus";
 import { EVENT_STREAM_CLOSED, EVENT_STREAM_OPEN, addToOutbox, dropFromOutbox, newOutboxId, openEventStream, reconcileOutbox, subscribeOutbox, type EventStream, type LocalOutboxEntry } from "@/lib/event-stream";
@@ -521,6 +521,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const [anthropicSlowMode, setAnthropicSlowMode] = useState(false);
   // omp's provider usage-limit stage (wrap-up allowance / /slow low priority).
   const [usageLimit, setUsageLimit] = useState<UsageLimitState | undefined>(undefined);
+  const [liveScheduledPrompts, setScheduledPrompts] = useState<ScheduledPromptInfo[] | undefined>(undefined);
   // Runtime session modes returned by get_state and changed via RPC
   // (set_interrupt_mode / set_auto_compaction).
   const [interruptMode, setInterruptMode] = useState<"immediate" | "wait">("immediate");
@@ -1231,6 +1232,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       setSlowModeEnabled(agentState.state?.slowModeEnabled ?? false);
       setSlowModeScope(agentState.state?.slowModeScope);
       setUsageLimit(agentState.state?.usageLimit);
+      setScheduledPrompts(agentState.state?.scheduledPrompts);
       if (agentState.state?.autoRetryEnabled !== undefined) setAutoRetryEnabled(agentState.state.autoRetryEnabled);
       if (agentState.state?.interruptMode !== undefined) setInterruptMode(agentState.state.interruptMode);
       if (agentState.state?.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(agentState.state.autoCompactionEnabled);
@@ -1376,6 +1378,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setSlowModeEnabled(liveState.slowModeEnabled ?? false);
           setSlowModeScope(liveState.slowModeScope);
           setUsageLimit(liveState.usageLimit);
+          setScheduledPrompts(liveState.scheduledPrompts);
           if (liveState.autoRetryEnabled !== undefined) setAutoRetryEnabled(liveState.autoRetryEnabled);
           if (liveState.interruptMode !== undefined) setInterruptMode(liveState.interruptMode);
           if (liveState.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(liveState.autoCompactionEnabled);
@@ -2594,7 +2597,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (cancelled) return;
           const tps = data?.state?.tokensPerSecond;
           setTokensPerSecond(typeof tps === "number" && Number.isFinite(tps) && tps > 0 ? tps : null);
-          if (data?.state) setUsageLimit(data.state.usageLimit);
+          if (data?.state) {
+            setUsageLimit(data.state.usageLimit);
+            setScheduledPrompts(data.state.scheduledPrompts);
+          }
         })
         .catch(() => {});
       return () => { cancelled = true; };
@@ -2611,7 +2617,10 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           if (cancelled) return;
           const tps = data?.state?.tokensPerSecond;
           // The usage-limit badge changes per provider response (lane entry, % left).
-          if (data?.state) setUsageLimit(data.state.usageLimit);
+          if (data?.state) {
+            setUsageLimit(data.state.usageLimit);
+            setScheduledPrompts(data.state.scheduledPrompts);
+          }
           setTokensPerSecond(typeof tps === "number" && Number.isFinite(tps) && tps > 0 ? tps : null);
         })
         .catch(() => {});
@@ -2890,6 +2899,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
               setSlowModeEnabled(d.state?.slowModeEnabled ?? false);
               setSlowModeScope(d.state?.slowModeScope);
               setUsageLimit(d.state?.usageLimit);
+              setScheduledPrompts(d.state?.scheduledPrompts);
               if (d.state?.extensionStatuses !== undefined) setExtensionStatuses(d.state.extensionStatuses ?? []);
               if (d.state?.extensionWidgets !== undefined) setExtensionWidgets(d.state.extensionWidgets ?? []);
               if (d.state?.todoPhases !== undefined) setTodoPhases(d.state.todoPhases ?? []);
@@ -3029,6 +3039,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             setSlowModeEnabled(d.state.slowModeEnabled ?? false);
             setSlowModeScope(d.state.slowModeScope);
             setUsageLimit(d.state.usageLimit);
+            setScheduledPrompts(d.state.scheduledPrompts);
             if (d.state.autoRetryEnabled !== undefined) setAutoRetryEnabled(d.state.autoRetryEnabled);
             if (d.state.interruptMode !== undefined) setInterruptMode(d.state.interruptMode);
             if (d.state.autoCompactionEnabled !== undefined) setAutoCompactionEnabled(d.state.autoCompactionEnabled);
@@ -3236,6 +3247,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       case "auto_retry_end":
         setRetryInfo(null);
+        break;
+      case "scheduled_prompts_update":
+        setScheduledPrompts(Array.isArray(event.prompts) ? event.prompts as ScheduledPromptInfo[] : []);
         break;
       case "auto_compaction_start":
         compactionGenRef.current += 1;
@@ -4403,6 +4417,25 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     }
   }, [addNotice]);
 
+  const runScheduledPromptCommand = useCallback(async (type: "cancel_scheduled_prompt" | "send_scheduled_prompt_now", id: number) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    setScheduledPrompts((prompts) => prompts?.filter((prompt) => prompt.id !== id));
+    try {
+      await sendAgentCommand(sid, { type, id });
+    } catch (error) {
+      addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
+    }
+  }, [addNotice]);
+  const cancelScheduledPrompt = useCallback((id: number) => runScheduledPromptCommand("cancel_scheduled_prompt", id), [runScheduledPromptCommand]);
+  const sendScheduledPromptNow = useCallback((id: number) => runScheduledPromptCommand("send_scheduled_prompt_now", id), [runScheduledPromptCommand]);
+  const sessionScheduledPrompt = session?.scheduledPrompt;
+  const scheduledPrompt = useMemo(() => {
+    if (liveScheduledPrompts) return liveScheduledPrompts[0] ?? null;
+    if (!sessionScheduledPrompt) return null;
+    return { dueAt: sessionScheduledPrompt.dueAt, usageReset: sessionScheduledPrompt.usageReset ? { attempt: 1, maxAttempts: 1 } : undefined };
+  }, [liveScheduledPrompts, sessionScheduledPrompt]);
+
   const handleHandoff = useCallback(async () => {
     const sid = sessionIdRef.current;
     if (!sid || isCompactingRef.current || agentRunningRef.current || bashRunningRef.current || editInFlightRef.current) return;
@@ -5166,7 +5199,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   return {
     // State
     data, loading, error, activeLeafId, messages, entryIds, showPreCompactionHistory, streamState,
-    agentRunning, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, sessionToolPreset, thinkingLevel, fastModeEnabled, fastModeActive, slowModeSupported, slowModeEnabled, slowModeScope, usageLimit, autoRetryEnabled, interruptMode, autoCompactionEnabled, steeringMode, followUpMode,
+    agentRunning, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, newSessionModel, toolPreset, sessionToolPreset, thinkingLevel, fastModeEnabled, fastModeActive, slowModeSupported, slowModeEnabled, slowModeScope, usageLimit, scheduledPrompt, autoRetryEnabled, interruptMode, autoCompactionEnabled, steeringMode, followUpMode,
     configuredThinkingLevel: isNew && !sessionIdRef.current ? thinkingLevel : configuredThinkingLevel,
     observedThinkingLevel, thinkingLevelPending, thinkingLevelDisabled: thinkingLevelPending || branchConfirmPending || catchUp.view().leafId !== null,
     liveModelMeta,
@@ -5183,6 +5216,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     pendingScrollToUserRef, initialScrollDoneRef, holdScrollPosition,
     // Actions
     handleSend, handleAbort, handleFork, handleEdit, handleModelChange, handleFastModeChange, handleSlowModeChange, handleAutoRetryChange, handleInterruptModeChange, handleAutoCompactionChange, handleSteeringModeChange, handleFollowUpModeChange, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, handleInterruptAndReply,
+    cancelScheduledPrompt, sendScheduledPromptNow,
     retrySession: () => { const sid = sessionIdRef.current; if (sid) void loadSession(sid, true, true); },
     handleCompact, handleHandoff, handleSteer, handleFollowUp, handleAbortCompaction,
     heldMessages, deleteHeldMessage, retryHeldMessage,

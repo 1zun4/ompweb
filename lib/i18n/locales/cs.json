@@ -2102,5 +2102,16 @@
   "modelsConfig.accountApiKey": "Klíč API",
   "modelsConfig.disconnectAccount": "Odpojit {label}",
   "modelsConfig.disconnectAccountTitle": "Odpojit účet?",
-  "modelsConfig.disconnectAccountBody": "omp smaže uložené přihlašovací údaje pro {label}. Ostatní účty tohoto poskytovatele zůstanou připojené."
+  "modelsConfig.disconnectAccountBody": "omp smaže uložené přihlašovací údaje pro {label}. Ostatní účty tohoto poskytovatele zůstanou připojené.",
+  "chatInput.scheduledPrompt.usageReset": "Limit využití dosažen · automatické pokračování v {time}",
+  "chatInput.scheduledPrompt.plain": "Naplánovaný prompt v {time}",
+  "chatInput.scheduledPrompt.attempt": "(pokus {attempt} z {maxAttempts})",
+  "chatInput.scheduledPrompt.continueNow": "Pokračovat hned",
+  "chatInput.scheduledPrompt.sendNow": "Odeslat hned",
+  "chatInput.scheduledPrompt.cancel": "Zrušit",
+  "sessionSidebar.continuesAt": "Automaticky pokračuje v {time}",
+  "sessionSidebar.scheduledPromptAt": "Naplánovaný prompt v {time}",
+  "messageView.usageResetContinued": "Limit využití obnoven · automaticky pokračováno",
+  "settingsConfig.continueAfterUsageReset": "Automaticky pokračovat po obnovení limitu využití",
+  "settingsConfig.continueAfterUsageResetDesc": "Když se tah zastaví na limitu využití, po jeho obnovení odeslat pokračovací zprávu."
 }

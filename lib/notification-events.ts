@@ -437,6 +437,7 @@ export function createNotificationDetector(): Detect {
       case "notice": {
         const source = str(frame.source);
         const message = str(frame.message);
+        if (source === "usage-reset" && message) return [{ ...base, type: "error", detail: message }];
         if (!source || !message || !MODEL_SWITCH_NOTICE_SOURCES.has(source)) return [];
         return [{ ...base, type: "modelSwitch", detail: message }];
       }

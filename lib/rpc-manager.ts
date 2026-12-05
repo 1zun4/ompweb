@@ -290,6 +290,8 @@ const PASSTHROUGH_COMMANDS = new Set([
   "btw_cancel",
   "get_btw_history",
   "get_client_message_status",
+  "cancel_scheduled_prompt",
+  "send_scheduled_prompt_now",
 ]);
 
 // Outlasts omp's cold prediction-daemon start (up to 3 × 30s start rounds plus a
@@ -2439,6 +2441,7 @@ export class AgentSessionWrapper {
       slowModeEnabled: state.slowModeEnabled ?? false,
       slowModeScope: state.slowModeScope,
       usageLimit: state.usageLimit,
+      scheduledPrompts: state.scheduledPrompts ?? [],
       todoPhases: state.todoPhases ?? [],
       extensionStatuses: Array.from(this.extensionStatuses, ([key, text]) => ({ key, text })),
       extensionWidgets: Array.from(this.extensionWidgets.values()),
