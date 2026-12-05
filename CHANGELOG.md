@@ -19,6 +19,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ### Fixed
 
+- **Messages from other sessions reach a running session right away.** `send_to_session` steers the target's running turn instead of failing or waiting behind it until the turn ends; an idle target starts a new turn with the message.
 - **Switch an existing chat back to Auto reasoning.** The composer shows the selected mode separately from this turn's effort, follows changes made in another tab, and restores the mode when you reopen the chat. Viewing an earlier branch shows the mode recorded in the displayed history without changing the live session. Sending from an earlier branch or navigating back to the live tip keeps the reasoning controls disabled while confirming the live mode; if it cannot be confirmed, the composer does not present the historical mode as current. Branch history displays without waiting for tip verification, and a failed or timed-out navigation keeps the last confirmed branch visible and reports the error. Older sessions without a recorded mode no longer appear to have selected a fixed level.
 - **Provider Usage keeps accounts visible when their limits are unavailable.** Paused accounts can still be resumed, and a failed quota fetch no longer removes stored account names. Signing out drops the account instead of leaving its cached limits behind.
 - **Horizontal scrollbars no longer clip file-panel tabs.** The tab row keeps its full height in narrow panels, including on mobile.

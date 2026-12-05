@@ -53,18 +53,12 @@ export const AGENT_TOOL_DEFINITIONS: HostToolDefinition[] = [
   {
     name: "send_to_session",
     description:
-      "Send a message to another omp-web session by ID. If the target is not running it is resumed first, as when a user opens it. Delivered messages carry trusted source metadata and explicitly tell the receiving agent they were not typed by the user.",
+      "Send a message to another omp-web session by ID. If the target is not running it is resumed first, as when a user opens it. An idle target starts a new turn with it; a running target gets it as a steer of its current turn. Delivered messages carry trusted source metadata and explicitly tell the receiving agent they were not typed by the user.",
     parameters: {
       type: "object",
       properties: {
         sessionId: { type: "string", description: "Target session ID (see list_sessions)." },
         message: { type: "string", description: "Message to deliver to the target session." },
-        delivery: {
-          type: "string",
-          description:
-            "How to deliver while the target is running: \"prompt\" starts a new turn (only when the target is idle), \"steer\" steers the running turn, \"followUp\" queues after it. Defaults to \"prompt\".",
-          enum: ["prompt", "steer", "followUp"],
-        },
         wait: {
           type: "boolean",
           description:
@@ -119,11 +113,9 @@ export interface AgentToolCreateSessionInput {
 
 export interface AgentToolDeliverInput {
   sessionId: string;
-  /** Already sender-attributed by executeAgentTool. */
-  message: string;
   clientMessageId: string;
-  origin: MessageOrigin;
-  delivery: "prompt" | "steer" | "followUp";
+  /** The sender-attributed message and its origin for the delivery deliver picks. */
+  attribute(delivery: AgentToolDeliverResult["delivery"]): { message: string; origin: MessageOrigin };
   wait: boolean;
   waitTimeoutMs: number;
 }
@@ -305,13 +297,6 @@ function parseModel(args: Record<string, unknown>): { provider?: string; modelId
   return { provider, modelId };
 }
 
-function parseDelivery(args: Record<string, unknown>): "prompt" | "steer" | "followUp" {
-  const delivery = args.delivery;
-  if (delivery === undefined || delivery === null) return "prompt";
-  if (delivery === "prompt" || delivery === "steer" || delivery === "followUp") return delivery;
-  throw new Error("Agent tool argument \"delivery\" must be \"prompt\", \"steer\", or \"followUp\".");
-}
-
 function parseWait(args: Record<string, unknown>): { wait: boolean; waitTimeoutMs: number } {
   const wait = args.wait;
   if (wait !== undefined && typeof wait !== "boolean") {
@@ -449,7 +434,6 @@ export async function executeAgentTool(
   }
   const message = requiredString(record, "message");
   checkMessageLength(message, "message");
-  const delivery = parseDelivery(record);
   const { wait, waitTimeoutMs } = parseWait(record);
   const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId);
   const sessions = await ops.listSessions();
@@ -475,7 +459,6 @@ export async function executeAgentTool(
         kind: "send_to_session",
         from: sourceRef(ctx),
         to: targetRef,
-        delivery,
         message,
       },
     );
@@ -483,17 +466,17 @@ export async function executeAgentTool(
       return {
         accepted: false, declined: true, targetSessionId: sessionId,
         targetSessionName: targetSession?.name ?? null, targetSession: targetRef,
-        delivery, waited: false, responseText: null,
+        waited: false, responseText: null,
       };
     }
   }
-  const origin = sessionOrigin(ctx, "send_to_session", delivery);
   const result = await ops.deliver({
     sessionId,
-    message: `${formatSessionOriginHeader(origin)}\n\n${message}`,
     clientMessageId: randomUUID(),
-    origin,
-    delivery,
+    attribute: (delivery) => {
+      const origin = sessionOrigin(ctx, "send_to_session", delivery);
+      return { message: `${formatSessionOriginHeader(origin)}\n\n${message}`, origin };
+    },
     wait,
     waitTimeoutMs,
   });
