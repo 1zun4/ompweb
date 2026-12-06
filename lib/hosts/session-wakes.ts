@@ -10,21 +10,25 @@ export type SessionWake = HostResumeEntry & ScheduledPrompt;
 type SessionWakesDeps = { wake(entry: SessionWake): Promise<void>; changed(): void; log(message: string): void };
 
 const MAX_DELAY_MS = 2 ** 31 - 1;
+const MAX_WAKE_ATTEMPTS = 10;
 
 export class SessionWakes {
   private readonly path: string;
   private readonly root: string;
   private entries = new Map<string, SessionWake>();
-  private readonly retryAt = new Map<string, number>();
+  private readonly retries = new Map<string, { at: number; count: number }>();
+  private readonly inFlight = new Set<string>();
   private timer?: NodeJS.Timeout;
   private invalid = false;
   private stopped = false;
   private readonly retryMs: number;
+  private readonly maxAttempts: number;
 
-  constructor(private readonly deps: SessionWakesDeps, options: { path?: string; sessionsRoot?: string; retryMs?: number } = {}) {
+  constructor(private readonly deps: SessionWakesDeps, options: { path?: string; sessionsRoot?: string; retryMs?: number; maxAttempts?: number } = {}) {
     this.path = options.path ?? join(getAgentDir(), "omp-web", "session-wakes.json");
     this.root = options.sessionsRoot ?? getSessionsDir();
     this.retryMs = options.retryMs ?? 60_000;
+    this.maxAttempts = options.maxAttempts ?? MAX_WAKE_ATTEMPTS;
   }
 
   load(): void {
@@ -73,7 +77,7 @@ export class SessionWakes {
       if (old && old.dueAt === next.dueAt && old.usageReset === next.usageReset && JSON.stringify(old.launch) === JSON.stringify(entry.launch)) return;
       this.entries.set(entry.sessionId, { ...entry, ...next });
     }
-    this.retryAt.delete(entry.sessionId);
+    this.retries.delete(entry.sessionId);
     this.flush();
     if (old?.dueAt !== next?.dueAt || old?.usageReset !== next?.usageReset) this.deps.changed();
     this.arm();
@@ -97,12 +101,17 @@ export class SessionWakes {
     } finally { rmSync(temp, { force: true }); }
   }
 
-  private wakeAt(entry: SessionWake): number { return Math.max(entry.dueAt, this.retryAt.get(entry.sessionId) ?? 0); }
+  private wakeAt(entry: SessionWake): number { return Math.max(entry.dueAt, this.retries.get(entry.sessionId)?.at ?? 0); }
 
   private arm(): void {
     clearTimeout(this.timer); this.timer = undefined;
-    if (this.stopped || this.entries.size === 0) return;
-    const at = Math.min(...[...this.entries.values()].map(entry => this.wakeAt(entry)));
+    if (this.stopped) return;
+    let at = Infinity;
+    for (const entry of this.entries.values()) {
+      if (this.inFlight.has(entry.sessionId)) continue;
+      at = Math.min(at, this.wakeAt(entry));
+    }
+    if (!Number.isFinite(at)) return;
     this.timer = setTimeout(() => this.tick(), Math.min(Math.max(0, at - Date.now()), MAX_DELAY_MS));
     this.timer.unref?.();
   }
@@ -112,12 +121,40 @@ export class SessionWakes {
     const now = Date.now();
     let removed = false;
     for (const entry of [...this.entries.values()]) {
-      if (this.wakeAt(entry) > now) continue;
-      if (!existsSync(entry.launch.sessionFile)) { this.entries.delete(entry.sessionId); this.retryAt.delete(entry.sessionId); removed = true; continue; }
-      this.retryAt.set(entry.sessionId, now + this.retryMs);
-      void this.deps.wake(entry).catch(error => this.deps.log(`could not wake session ${entry.sessionId}: ${String(error)}`));
+      if (this.inFlight.has(entry.sessionId) || this.wakeAt(entry) > now) continue;
+      if (!existsSync(entry.launch.sessionFile)) { this.entries.delete(entry.sessionId); this.retries.delete(entry.sessionId); removed = true; continue; }
+      this.inFlight.add(entry.sessionId);
+      void this.attemptWake(entry);
     }
     if (removed) { this.flush(); this.deps.changed(); }
+    this.arm();
+  }
+
+  private async attemptWake(entry: SessionWake): Promise<void> {
+    try {
+      await this.deps.wake(entry);
+      this.inFlight.delete(entry.sessionId);
+      if (this.stopped) return;
+      if (this.entries.get(entry.sessionId) === entry) {
+        this.retries.set(entry.sessionId, { at: Date.now() + this.retryMs, count: 0 });
+      }
+    } catch (error) {
+      this.inFlight.delete(entry.sessionId);
+      if (this.stopped) return;
+      if (this.entries.get(entry.sessionId) === entry) {
+        const count = (this.retries.get(entry.sessionId)?.count ?? 0) + 1;
+        if (count >= this.maxAttempts) {
+          this.entries.delete(entry.sessionId);
+          this.retries.delete(entry.sessionId);
+          this.flush();
+          this.deps.changed();
+          this.deps.log(`gave up waking session ${entry.sessionId} after ${count} attempts: ${String(error)}`);
+        } else {
+          this.retries.set(entry.sessionId, { at: Date.now() + this.retryMs, count });
+          this.deps.log(`could not wake session ${entry.sessionId}: ${String(error)}`);
+        }
+      }
+    }
     this.arm();
   }
 }
