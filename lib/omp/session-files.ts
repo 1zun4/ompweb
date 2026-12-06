@@ -635,9 +635,43 @@ export function buildSessionTree(entries: SessionEntry[]): SessionTreeNode[] {
   return roots;
 }
 
-/** The persisted leaf: the last appended entry (matches omp's loaded-session leaf). */
-export function getLeafEntryId(entries: SessionEntry[]): string | null {
-  return entries.length > 0 ? entries[entries.length - 1].id : null;
+function sessionEntryLeafId(entry: { id: string; activeLeafId?: string | null }): string | null {
+  if (entry.activeLeafId === null) return null;
+  if (typeof entry.activeLeafId === "string") return entry.activeLeafId;
+  return entry.id;
+}
+
+function lastSelfSelectedLeafId(entries: readonly { id: string; activeLeafId?: string | null }[]): string | null {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (sessionEntryLeafId(entry) === entry.id) return entry.id;
+  }
+  return null;
+}
+
+function hasEntryId(entries: readonly { id: string }[], id: string): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].id === id) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve the persisted active leaf (mirrors omp's resolveSessionLeafId).
+ * Out-of-band entries (e.g. background model_usage or branch-appended messages)
+ * carry `activeLeafId` so appending them after a newer turn does not pull the
+ * active leaf back to their older `parentId`.
+ */
+export function getLeafEntryId(
+  entries: readonly { id: string; activeLeafId?: string | null }[],
+  byId?: ReadonlyMap<string, unknown>,
+): string | null {
+  const last = entries.at(-1);
+  if (!last) return null;
+  const candidate = sessionEntryLeafId(last);
+  if (candidate === null || candidate === last.id) return candidate;
+  if (byId ? byId.has(candidate) : hasEntryId(entries, candidate)) return candidate;
+  return lastSelfSelectedLeafId(entries);
 }
 
 // ============================================================================
@@ -1091,6 +1125,21 @@ export function scanSessionInfoCached(filePath: string): OmpSessionInfo | undefi
 }
 
 /**
+ * Longest stretch of scanning before {@link listAllSessionInfos} hands the
+ * event loop back. A per-file scan is one stat plus two small window reads, so
+ * a slice of a few files stays well inside this; the point is that a 4,000-file
+ * corpus no longer blocks the loop for seconds (measured: 4.8 s cold, 0 ticks).
+ */
+const SESSION_LIST_SLICE_MS = 8;
+
+/** Let queued I/O and timers run before the next slice. */
+function yieldToEventLoop(): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setImmediate(resolve);
+  return promise;
+}
+
+/**
  * List all sessions across all project subdirectories (newest first). Only
  * `<sessionsDir>/<projectDir>/*.jsonl` files are scanned — per-session
  * artifacts directories (session file name minus .jsonl) are skipped because
@@ -1101,15 +1150,28 @@ export function scanSessionInfoCached(filePath: string): OmpSessionInfo | undefi
  * invalidates for free on every add/remove while turning repeated listing
  * requests (sidebar poll, page loads) into a single stat. Per-file scanning is
  * still memoized by scanSessionInfoCached on (size, mtimeMs).
+ *
+ * The per-file scan is synchronous (statSync + readSync + JSON parse), so the
+ * loop yields to the event loop every {@link SESSION_LIST_SLICE_MS}: a cold
+ * 4,000-file walk used to hold the loop for ~4.8 s, starving every other
+ * request (the message search measured exactly that). Yielding between files
+ * bounds the stall to one slice plus one file instead of the whole corpus.
  */
 export async function listAllSessionInfos(): Promise<OmpSessionInfo[]> {
   const sessionsRoot = getSessionsDir();
   const files = await listSessionFiles(sessionsRoot);
 
   const sessions: OmpSessionInfo[] = [];
-  for (const file of files) {
-    const info = scanSessionInfoCached(file);
+  let sliceStart = Date.now();
+  for (let index = 0; index < files.length; index++) {
+    const info = scanSessionInfoCached(files[index]);
     if (info) sessions.push(info);
+    // Checked every few files: Date.now() per file would be wasted work, and a
+    // slice of four still keeps the stall at a few milliseconds.
+    if ((index & 3) === 3 && Date.now() - sliceStart >= SESSION_LIST_SLICE_MS) {
+      await yieldToEventLoop();
+      sliceStart = Date.now();
+    }
   }
   sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
   return sessions;

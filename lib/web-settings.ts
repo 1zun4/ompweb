@@ -5,6 +5,7 @@ import { getAgentDir } from "./omp/paths";
 import { BROWSER_TRANSPORTS, type BrowserTransport, type BrowserTransportState } from "./event-stream-protocol";
 import { DEFAULT_UPLOAD_RETENTION_DAYS, isUploadRetentionDays } from "./upload-limits";
 import { isRecord } from "./type-guards";
+import { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, isAgentToolChainDepth } from "./agent-tool-limits";
 
 export type GithubActionsOperation = "dispatch" | "cancel" | "rerun";
 export type GithubActionsPermission = "deny" | "ask" | "allow";
@@ -24,6 +25,8 @@ export interface WebServerSettings {
   agentToolsEnabled: boolean;
   /** send_to_session from a session on another host reaches its target without asking the user each time. */
   agentMessagesUnasked: boolean;
+  /** Agent-to-agent hops before a cross-session chain is stopped, 0 for no cap (lib/agent-tool-limits.ts); a message from a person resets it. */
+  agentToolChainDepth: number;
   /** The GitHub agent tools may post and resolve threads as the server's `gh` account without asking the user each time. */
   githubWritesUnasked: boolean;
   /** Per-operation approval policy for GitHub Actions mutations. */
@@ -44,6 +47,7 @@ const DEFAULTS: WebServerSettings = {
   autoResumeSessions: false,
   agentToolsEnabled: false,
   agentMessagesUnasked: false,
+  agentToolChainDepth: DEFAULT_AGENT_TOOL_CHAIN_DEPTH,
   githubWritesUnasked: false,
   githubActionsPermissions: { dispatch: "ask", cancel: "ask", rerun: "ask" },
   agentEnv: {},
@@ -98,6 +102,7 @@ function normalizeSettings(raw: Record<string, unknown>): WebServerSettings {
     autoResumeSessions: raw.autoResumeSessions === true,
     agentToolsEnabled: raw.agentToolsEnabled === true,
     agentMessagesUnasked: raw.agentMessagesUnasked === true,
+    agentToolChainDepth: isAgentToolChainDepth(raw.agentToolChainDepth) ? raw.agentToolChainDepth : DEFAULT_AGENT_TOOL_CHAIN_DEPTH,
     githubWritesUnasked: raw.githubWritesUnasked === true,
     githubActionsPermissions: readGithubActionsPermissions(raw.githubActionsPermissions),
     agentEnv: readAgentEnvRecord(raw.agentEnv),

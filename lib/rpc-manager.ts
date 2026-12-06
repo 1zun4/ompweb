@@ -2216,6 +2216,7 @@ export class AgentSessionWrapper {
         sourceHostId: this.host.id,
         sourceHostLabel: this.host.label,
         enabled: loadWebServerSettings().agentToolsEnabled,
+        maxChainDepth: loadWebServerSettings().agentToolChainDepth,
         guard: getAgentToolGuard(),
         confirm: (title, payload) => this.confirmFromServer(title, payload, cancel.signal),
         signal: cancel.signal,
@@ -3648,6 +3649,15 @@ function getAgentToolGuard(): AgentToolGuard {
   return globalThis.__ompAgentToolGuard;
 }
 
+/** A person's message reached the session (#591): every id it answers to starts a new agent-tool chain. */
+export function resetAgentToolChainDepth(...sessionIds: string[]): void {
+  const guard = getAgentToolGuard();
+  for (const sessionId of sessionIds) {
+    if (!sessionId) continue;
+    for (const key of getRpcSessionKeys(sessionId)) guard.resetDepth(key);
+  }
+}
+
 /** omp's command for each agent-tool delivery; the `Record` makes a new delivery fail to compile until it is mapped. */
 const DELIVERY_COMMAND: Record<AgentToolDeliverResult["delivery"], string> = { prompt: "prompt", steer: "steer", followUp: "follow_up" };
 
@@ -3776,9 +3786,10 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
       // A steer would interrupt the target's open ask: it goes as a follow-up, which the result reports.
       const awaitingAsk = target.isAwaitingAsk();
       const delivery = awaitingAsk || target.isRunningShellOnly() ? "followUp" : target.isRunning() ? "steer" : "prompt";
-      const send = () => {
+      const send = async () => {
         const { message, origin } = input.attribute(delivery);
-        return target.send({ type: DELIVERY_COMMAND[delivery], message, clientMessageId: input.clientMessageId }, { origin });
+        await target.send({ type: DELIVERY_COMMAND[delivery], message, clientMessageId: input.clientMessageId }, { origin });
+        input.onAccepted?.();
       };
       const dispatch = () => cold ? target.withPendingCommand(send, true) : send();
       if (!input.wait) {
