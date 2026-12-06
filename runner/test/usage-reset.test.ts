@@ -28,11 +28,10 @@ afterEach(async () => {
 
 type Event = { type: string } & Record<string, unknown>;
 
-async function setup(resetAt: number | undefined, responses: object[], enabled = true) {
+async function setup(resetAt: number | undefined, responses: object[]) {
 	process.env.OMPWEB_HOST_SOCKET = path.join(os.tmpdir(), `ompweb-usage-reset-test-${process.pid}.sock`);
 	test = await createTestSession({ responses: responses as never });
 	const session = test.session;
-	if (enabled) cfgContinueAfterUsageReset.set(session.settings, true);
 	const events: Event[] = [];
 	const waiters = new Set<{ from: number; match: (event: Event) => boolean; resolve: (event: Event) => void }>();
 	cleanups.push(
@@ -160,12 +159,12 @@ describe("continue after a usage limit resets", () => {
 		expect(session.scheduledPrompts.prompts).toEqual([]);
 	});
 
-	it("does nothing by default or when the error is not a usage limit", async () => {
-		const { session, events } = await setup(
-			Date.now() + HOUR,
-			[USAGE_LIMIT, { stopReason: "error", errorMessage: "500 internal server error" }],
-			false,
-		);
+	it("does nothing when the setting is off or the error is not a usage limit", async () => {
+		const { session, events } = await setup(Date.now() + HOUR, [
+			USAGE_LIMIT,
+			{ stopReason: "error", errorMessage: "500 internal server error" },
+		]);
+		cfgContinueAfterUsageReset.set(session.settings, false);
 		await session.prompt("do the work");
 		cfgContinueAfterUsageReset.set(session.settings, true);
 		await session.prompt("again");
