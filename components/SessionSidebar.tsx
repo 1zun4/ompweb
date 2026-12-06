@@ -57,7 +57,7 @@ import {
   hostsCameOnline,
 } from "./SessionSidebar-helpers";
 import { OmpWebTitle, SIDEBAR_BUTTON_TRANSITION, SidebarIconButton, SidebarPortalMenu } from "./SessionSidebar-chrome";
-import { HostGroup, isSessionDrag, PinnedSessionsGroup, ProjectRow, type HostNodeLabel } from "./SessionSidebar-rows";
+import { HostGroup, isSessionDrag, PinnedSessionsGroup, ProjectRow, SubagentRowsContext, type HostNodeLabel, type SubagentRowsProps } from "./SessionSidebar-rows";
 
 /** Deadline for one /api/sessions fetch. A wedged-but-listening server never
  * answers; without this the initial spinner would pend forever. */
@@ -73,7 +73,7 @@ declare global {
   }
 }
 
-interface Props {
+interface Props extends SubagentRowsProps {
   selectedSessionId: string | null;
   /** The active session can exist in memory before its JSONL file is flushed. */
   optimisticSession?: SessionInfo | null;
@@ -148,9 +148,9 @@ function loadCollapsedHosts(): Set<string> {
   }
 }
 
-export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, optimisticSession, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, usageVisible = true, onOpenSettings, onOpenArchive, navigation, updateAvailable, settingsOpen = false, onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
-
-
+export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, subagent, onSelectSubagent, optimisticSession, onSelectSession, onNewSession, initialSessionId, initialSessionHostId, skipInitialProjectSelection, onInitialRestoreDone, refreshKey, onSessionDeleted, selectedCwd: selectedCwdProp, selectedHostId: selectedHostIdProp, selectedLogicalProjectKey, onCwdChange, onWorkspaceOptionsChange, onWorktreeContextChange, addProjectOpen, addProjectHostId = LOCAL_HOST_ID, setAddProjectOpen, usageVisible = true, onOpenSettings, onOpenArchive, navigation, updateAvailable, settingsOpen = false, onClose, onSearchQueryChange, onOpenSearchMatch }: Props) {
+  const subagentRows = useMemo(() => ({ subagent, onSelectSubagent }), [subagent, onSelectSubagent]);
+  const viewedSessionId = subagent ? null : selectedSessionId;
   const { t } = useI18n();
   const [allSessions, setAllSessions] = useState<SessionInfo[]>([]);
   // Pinned session ids in sidebar order (server-side, shared by every device).
@@ -538,7 +538,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
   useEffect(() => {
     const previous = previousRunningSessionIdsRef.current;
     const allCompleted = [...previous].filter((id) => !runningSessionIds.has(id));
-    const completedInBackground = allCompleted.filter((id) => id !== selectedSessionId);
+    const completedInBackground = allCompleted.filter((id) => id !== viewedSessionId);
     const newlyRunning = [...runningSessionIds].filter((id) => !previous.has(id));
 
     if (allCompleted.length > 0 || newlyRunning.length > 0) {
@@ -572,17 +572,17 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     }
 
     previousRunningSessionIdsRef.current = runningSessionIds;
-  }, [runningSessionIds, selectedSessionId, loadSessions, recentRunsLimit]);
+  }, [runningSessionIds, viewedSessionId, loadSessions, recentRunsLimit]);
 
   useEffect(() => {
-    if (!selectedSessionId) return;
+    if (!viewedSessionId) return;
     setUnreadSessionIds((prev) => {
-      if (!prev.has(selectedSessionId)) return prev;
+      if (!prev.has(viewedSessionId)) return prev;
       const next = new Set(prev);
-      next.delete(selectedSessionId);
+      next.delete(viewedSessionId);
       return next;
     });
-  }, [selectedSessionId]);
+  }, [viewedSessionId]);
   // Keep this browser's other tabs in step: opening a finished session in one
   // tab clears its check everywhere. The session open in this tab counts as
   // seen, so it never adopts a check (dropping it is written back).
@@ -592,12 +592,12 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
       const stored = loadUnreadSessionIds();
       // Write the drop back here: when this tab's set already equals the rest,
       // no state change would reach the persistence effect.
-      if (selectedSessionId && stored.delete(selectedSessionId)) saveUnreadSessionIds(stored);
+      if (viewedSessionId && stored.delete(viewedSessionId)) saveUnreadSessionIds(stored);
       setUnreadSessionIds((prev) => (prev.size === stored.size && [...stored].every((id) => prev.has(id)) ? prev : stored));
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [selectedSessionId]);
+  }, [viewedSessionId]);
 
 
   const restoredRef = useRef(false);
@@ -1964,6 +1964,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
             </div>
           )}
 
+          <SubagentRowsContext.Provider value={subagentRows}>
           {!loading && (pinnedSessions.length > 0 || (sessionDragActive && !filtersActive)) && (
             <PinnedSessionsGroup
               sessions={pinnedSessions}
@@ -2065,6 +2066,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
               </HostGroup>
             );
           })}
+          </SubagentRowsContext.Provider>
         </div>
 
       {/* Provider usage bar — pinned above Settings */}
