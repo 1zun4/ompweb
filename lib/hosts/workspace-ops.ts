@@ -78,6 +78,7 @@ async function gitOrigin(requested: string): Promise<Omit<GitOrigin, "path">> {
 }
 
 const DIRTY_WORKTREE = /contains modified or untracked files|is dirty/i;
+const CLEANUP_PREVIEW_BUDGET_MS = 15_000;
 
 function isPathList(value: unknown): value is string[] {
   return Array.isArray(value) && value.length <= 10000 && value.every((entry) => typeof entry === "string");
@@ -288,6 +289,7 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
       const ran = [...sessionCwds(), ...(await listArchivedSessions()).map((archive) => ({ cwd: archive.cwd, at: archive.created.getTime() }))];
       return holdSessionStarts(async (liveCwds) => {
         const cleanup: WorktreeCleanup = { removed: [], kept: [] };
+        const previewDeadline = paths ? 0 : Date.now() + CLEANUP_PREVIEW_BUDGET_MS;
         for (const tree of await listWorktrees(directory)) {
           if (tree.isMain || (paths && !paths.includes(tree.path))) continue;
           try {
@@ -296,9 +298,16 @@ export function createWorkspaceService(uploads: StagedUploads, emit: (id: string
             const stat = fs.lstatSync(tree.path);
             const sessionRan = ran.some((entry) => entry.at >= stat.birthtimeMs && isPathWithinRoots(entry.cwd, root));
             if (stat.isSymbolicLink() || !sessionRan || holdsTranscripts(tree.path) || !unused()) continue;
-            if (!paths && await isDirty(tree.path)) {
-              cleanup.kept.push({ ...tree, dirty: true, error: "Worktree contains modified or untracked files" });
-              continue;
+            if (!paths) {
+              const remaining = previewDeadline - Date.now();
+              if (remaining <= 0) {
+                cleanup.kept.push({ ...tree, dirty: false, error: "Timed out checking worktree status" });
+                continue;
+              }
+              if (await isDirty(tree.path, Math.min(5_000, remaining))) {
+                cleanup.kept.push({ ...tree, dirty: true, error: "Worktree contains modified or untracked files" });
+                continue;
+              }
             }
             if (paths && !(await removeWorktree(directory, tree.path, false, unused))) continue;
             cleanup.removed.push(tree);
