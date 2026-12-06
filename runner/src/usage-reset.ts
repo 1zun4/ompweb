@@ -11,7 +11,7 @@ import { classifyRunError } from "./prompt-results";
 export const cfgContinueAfterUsageReset = register({
 	id: "retry.continueAfterUsageReset",
 	type: "boolean",
-	default: true,
+	default: false,
 });
 
 export const USAGE_RESET_PROMPT = "Your usage limit has reset. Continue the task from where you stopped.";
