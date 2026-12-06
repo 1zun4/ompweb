@@ -1973,7 +1973,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     </NativeSetting>
                     <NativeSetting searchId="continue-after-usage-reset" label={t("settingsConfig.continueAfterUsageReset")} description={t("settingsConfig.continueAfterUsageResetDesc")} scope="Native OMP">
                       <ToggleSwitch
-                        checked={nativeSettings?.retry?.continueAfterUsageReset ?? true}
+                        checked={nativeSettings?.retry?.continueAfterUsageReset ?? false}
                         onChange={(checked) => patchSection("retry", { continueAfterUsageReset: checked })}
                       />
                     </NativeSetting>
