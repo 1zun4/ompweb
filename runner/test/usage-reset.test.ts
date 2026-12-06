@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgRetryUsageAwareFallback, cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { promptingCommands } from "../src/commands/prompting";
 import { subscribeHostEvents } from "../src/events";
 import { cfgContinueAfterUsageReset, type ScheduledPromptInfo, USAGE_RESET_PROMPT, watchUsageResets } from "../src/usage-reset";
@@ -9,6 +10,12 @@ import { createTestSession, type Frame, type TestSession } from "./harness";
 
 const USAGE_LIMIT = { stopReason: "error" as const, errorMessage: "429 rate_limit_error: You've hit your usage limit" };
 const HOUR = 3_600_000;
+
+function depleteUsage(session: AgentSession): void {
+	cfgRetryUsageAwareFallback.set(session.settings, true);
+	cfgRetryUsageReservePolicy.set(session.settings, "fail-closed");
+	session.modelRegistry.authStorage.health.model = async () => ({ state: "depleted", accounts: [] });
+}
 
 let test: TestSession | undefined;
 const cleanups: (() => void)[] = [];
@@ -91,6 +98,32 @@ describe("continue after a usage limit resets", () => {
 		await session.prompt("do the work");
 		await next(isScheduled(1));
 		expect(session.scheduledPrompts.prompts[0]).toMatchObject({ text: USAGE_RESET_PROMPT, dueAt: resetAt + 30_000 });
+	});
+
+	it("holds a message the usage preflight refuses until the reset and reports it as scheduled", async () => {
+		const resetAt = Date.now() + HOUR;
+		const { session, next } = await setup(resetAt, []);
+		depleteUsage(session);
+		const frames: Frame[] = [];
+		session.scheduledPrompts.add(USAGE_RESET_PROMPT, resetAt + 30_000);
+		await promptingCommands.prompt({ session, send: frame => frames.push(frame), id: 7 }, { message: "use the new parser" });
+		expect((await next(isNotice)).message).toStartWith("Usage limit reached. Your message will be sent at ");
+		expect(session.scheduledPrompts.prompts).toMatchObject([{ text: "use the new parser", dueAt: resetAt + 30_000 }]);
+		await Bun.sleep(10);
+		expect(frames).toContainEqual(expect.objectContaining({ t: "prompt_result", id: 7, agentInvoked: false, scheduled: true }));
+		expect(frames.some(frame => frame.t === "prompt_error")).toBe(false);
+		expect(userTexts(session)).toEqual([]);
+	});
+
+	it("holds a scheduled prompt again when the usage preflight refuses it as it fires", async () => {
+		const resetAt = Date.now() + HOUR;
+		const { session, next } = await setup(resetAt, []);
+		depleteUsage(session);
+		session.scheduledPrompts.add(USAGE_RESET_PROMPT, Date.now() - 1_000);
+		session.scheduledPrompts.start();
+		await next(event => isScheduled(1)(event) && scheduled(event)[0].dueAt === resetAt + 30_000);
+		expect(session.scheduledPrompts.prompts).toMatchObject([{ text: USAGE_RESET_PROMPT, dueAt: resetAt + 30_000 }]);
+		expect(userTexts(session)).toEqual([]);
 	});
 
 	it("drops the continuation when the user sends a message", async () => {

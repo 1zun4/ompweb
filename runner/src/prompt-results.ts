@@ -102,6 +102,11 @@ export class PromptResults {
 		this.#report(ticket, false, { status: "completed" });
 	}
 
+	/** The prompt was held until the usage limit resets: scheduled, not sent and not failed. */
+	hold(ticket: PromptTicket): void {
+		this.#report(ticket, false, { status: "completed" }, true);
+	}
+
 	/** The prompt failed before reaching the agent. */
 	fail(ticket: PromptTicket, message: string): void {
 		this.#report(ticket, false, { status: "error", error: { message, retryable: false } });
@@ -147,7 +152,7 @@ export class PromptResults {
 		return { status: "error", error: { message: refusal.message, retryable: false, code: "cost_cap" } };
 	}
 
-	#report(ticket: PromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
+	#report(ticket: PromptTicket, agentInvoked: boolean, outcome: RunOutcome, scheduled = false): void {
 		if (!this.#open.delete(ticket)) return;
 		// Next macrotask: keeps prompt_result behind the cmd's own `res` and lets queue drains land before
 		// `sessionSettled` is read.
@@ -159,6 +164,7 @@ export class PromptResults {
 				status: outcome.status,
 				sessionSettled: isSessionSettled(this.#session, this.#scheduledTurn),
 				...(outcome.error ? { error: outcome.error } : {}),
+				...(scheduled ? { scheduled: true } : {}),
 			}),
 		);
 	}

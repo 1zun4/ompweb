@@ -4,6 +4,8 @@ import { register } from "@oh-my-pi/pi-coding-agent/config/registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { formatSlowModeResetClock } from "@oh-my-pi/pi-coding-agent/session/anthropic-slow-mode";
 import { RESET_GRACE_MS } from "@oh-my-pi/pi-coding-agent/session/scheduled-prompts";
+import { cfgRetryUsageReservePct } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { logger } from "@oh-my-pi/pi-utils";
 import { classifyRunError } from "./prompt-results";
 
 export const cfgContinueAfterUsageReset = register({
@@ -16,6 +18,19 @@ export const USAGE_RESET_PROMPT = "Your usage limit has reset. Continue the task
 export const MAX_USAGE_RESET_CONTINUATIONS = 3;
 const MAX_RESET_WAIT_MS = 24 * 60 * 60_000;
 const RESET_LOOKUP_MS = 10_000;
+const PREFLIGHT_BLOCKED = "Usage preflight blocked:";
+
+type ResetLookup = (signal: AbortSignal, preflight: boolean) => Promise<number | undefined>;
+
+const holders = new WeakMap<AgentSession, (text: string) => Promise<boolean>>();
+
+export function isUsagePreflightBlock(message: string | undefined): boolean {
+	return message?.includes(PREFLIGHT_BLOCKED) === true;
+}
+
+export function holdUntilReset(session: AgentSession, text: string): Promise<boolean> {
+	return holders.get(session)?.(text) ?? Promise.resolve(false);
+}
 
 export interface ScheduledPromptInfo {
 	id: number;
@@ -57,16 +72,39 @@ export function scheduledPromptInfo(session: AgentSession): ScheduledPromptInfo[
 	}));
 }
 
+async function preflightResetAt(session: AgentSession, signal: AbortSignal): Promise<number | undefined> {
+	const model = session.model;
+	if (!model) return undefined;
+	const health = await session.modelRegistry.authStorage.health.model(model.provider, {
+		modelId: model.id,
+		sessionId: session.sessionId,
+		baseUrl: model.baseUrl,
+		reserveFraction: cfgRetryUsageReservePct.get(session.settings) / 100,
+		signal,
+	});
+	const now = Date.now();
+	const resets = health.accounts.flatMap(account =>
+		account.state !== "healthy" && account.resetsAt !== undefined && account.resetsAt > now ? [account.resetsAt] : [],
+	);
+	return resets.length > 0 ? Math.min(...resets) : undefined;
+}
+
 export function watchUsageResets(
 	session: AgentSession,
-	resetAt: (signal: AbortSignal) => Promise<number | undefined> = signal => session.resolveRateLimitResetAt(signal),
+	resetAt: ResetLookup = async (signal, preflight) =>
+		(preflight ? await preflightResetAt(session, signal).catch(() => undefined) : undefined) ??
+		session.resolveRateLimitResetAt(signal),
 ): () => void {
 	let generation = 0;
 	const scheduler = session.scheduledPrompts;
 	const pending = () => scheduler.prompts.filter(prompt => prompt.text === USAGE_RESET_PROMPT);
-	const notice = (level: "info" | "warning", message: string) => session.emitNotice(level, message, "usage-reset");
+	const notice = (level: "info" | "warning", message: string) => {
+		logger.info("usage-reset", { sessionId: session.sessionId, level, message });
+		session.emitNotice(level, message, "usage-reset");
+	};
+	const clock = (at: number) => formatSlowModeResetClock(Math.round(at / 1000));
 
-	const schedule = async () => {
+	const schedule = async (preflight: boolean) => {
 		const run = ++generation;
 		if (!cfgContinueAfterUsageReset.get(session.settings) || pending().length > 0) return;
 		if (usageResetContinuations(session) >= MAX_USAGE_RESET_CONTINUATIONS) {
@@ -76,7 +114,7 @@ export function watchUsageResets(
 			);
 			return;
 		}
-		const at = await resetAt(AbortSignal.timeout(RESET_LOOKUP_MS)).catch(() => undefined);
+		const at = await resetAt(AbortSignal.timeout(RESET_LOOKUP_MS), preflight).catch(() => undefined);
 		if (run !== generation || pending().length > 0) return;
 		const now = Date.now();
 		if (at === undefined || at <= now) {
@@ -86,15 +124,50 @@ export function watchUsageResets(
 		if (at - now > MAX_RESET_WAIT_MS) {
 			notice(
 				"info",
-				`The usage limit resets ${formatSlowModeResetClock(Math.round(at / 1000))}, more than 24 hours away, so this session will not continue automatically.`,
+				`The usage limit resets ${clock(at)}, more than 24 hours away, so this session will not continue automatically.`,
 			);
 			return;
 		}
 		const prompt = scheduler.add(USAGE_RESET_PROMPT, at + RESET_GRACE_MS);
-		notice("info", `Usage limit reached. Continuing automatically at ${formatSlowModeResetClock(Math.round(prompt.dueAt / 1000))}.`);
+		notice("info", `Usage limit reached. Continuing automatically at ${clock(prompt.dueAt)}.`);
 	};
 
-	return session.subscribe(event => {
+	const hold = async (text: string): Promise<boolean> => {
+		if (!cfgContinueAfterUsageReset.get(session.settings)) return false;
+		const at = await resetAt(AbortSignal.timeout(RESET_LOOKUP_MS), true).catch(() => undefined);
+		const now = Date.now();
+		if (at === undefined || at <= now || at - now > MAX_RESET_WAIT_MS) return false;
+		if (text !== USAGE_RESET_PROMPT) {
+			generation++;
+			for (const pendingPrompt of pending()) scheduler.cancel(pendingPrompt.id);
+		}
+		const prompt = scheduler.add(text, at + RESET_GRACE_MS);
+		notice(
+			"info",
+			text === USAGE_RESET_PROMPT
+				? `Usage limit reached. Continuing automatically at ${clock(prompt.dueAt)}.`
+				: `Usage limit reached. Your message will be sent at ${clock(prompt.dueAt)}.`,
+		);
+		return true;
+	};
+	holders.set(session, hold);
+	const scheduledTexts = new Map<number, string>();
+	const remember = () => {
+		for (const prompt of scheduler.prompts) scheduledTexts.set(prompt.id, prompt.text);
+	};
+	remember();
+	const forget = scheduler.subscribe(remember);
+
+	const unsubscribe = session.subscribe(event => {
+		if (event.type === "notice" && event.source === "schedule" && isUsagePreflightBlock(event.message)) {
+			const text = scheduledTexts.get(Number(/^Scheduled prompt #(\d+) failed:/.exec(event.message)?.[1]));
+			if (text !== undefined) {
+				void hold(text).then(held => {
+					if (!held) notice("warning", event.message);
+				});
+			}
+			return;
+		}
 		if (event.type === "message_start") {
 			const text = userText(event.message);
 			if (text === undefined || text === USAGE_RESET_PROMPT) return;
@@ -107,9 +180,14 @@ export function watchUsageResets(
 		if (last?.role !== "assistant" || last.stopReason !== "error") return;
 		if (
 			!AIError.is(classifyRunError(last), AIError.Flag.UsageLimit) &&
-			!last.errorMessage?.startsWith("Usage preflight blocked:")
+			!isUsagePreflightBlock(last.errorMessage)
 		)
 			return;
-		void schedule();
+		void schedule(isUsagePreflightBlock(last.errorMessage));
 	});
+	return () => {
+		unsubscribe();
+		forget();
+		holders.delete(session);
+	};
 }

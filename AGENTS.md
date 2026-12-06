@@ -402,7 +402,10 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   one from `scheduled_prompts_update` (`lib/hosts/session-wakes.ts`) and, when
   it is due and the session has no channel, starts its omp without a prompt
   (`ChannelTable.wake`); the runner fires overdue prompts itself. A failed
-  start retries after a minute.
+  start retries after a minute. A prompt omp's usage preflight refuses
+  (`Usage preflight blocked:`) is held instead: a typed one becomes a scheduled
+  prompt for the reset and its `prompt_result` carries `scheduled: true`, which
+  the outbox counts as delivered; a scheduled one is scheduled again.
 - The per-web-server recovery mechanism below runs only for a transport without `hostOwnedLifecycle`.
 - Off by default (`autoResumeSessions` in `omp-web-settings.json`). When on,
   `notifyRunningChange()` keeps `omp-web-interrupted-sessions-<pid>.json` in

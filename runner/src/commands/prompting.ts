@@ -18,11 +18,12 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { type ClientMessageClaim, claimClientMessage, submitCorrelated } from "../correlation";
 import { checkSettled, scheduledTurnProbe } from "../events";
 import { GOAL_OPS, GoalController } from "../goal";
 import { PromptResults, type PromptTicket, reportPromptResult } from "../prompt-results";
+import { holdUntilReset, isUsagePreflightBlock } from "../usage-reset";
 import type { CommandContext, CommandTable, FrameTable } from "./types";
 
 type ImageContent = NonNullable<Parameters<AgentSession["steer"]>[1]>[number];
@@ -241,7 +242,16 @@ function dispatchInput(ctx: CommandContext, input: UserInput): Promise<InputOutc
 			submitCorrelated(
 				input.claim,
 				onPromptAdmitted,
-				hooks => session.prompt(text, { images, streamingBehavior: input.streamingBehavior, userInitiated: true, ...hooks }),
+				hooks =>
+					session
+						.prompt(text, { images, streamingBehavior: input.streamingBehavior, userInitiated: true, ...hooks })
+						.catch(async (error: unknown) => {
+							if (images?.length || !isUsagePreflightBlock(toError(error).message) || !(await holdUntilReset(session, text))) {
+								throw error;
+							}
+							state.results.hold(ticket);
+							return false;
+						}),
 				// prompt() resolving false means the input was handled locally.
 				true,
 			),

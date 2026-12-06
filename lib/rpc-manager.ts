@@ -500,6 +500,10 @@ function watchReplacement(wrapper: AgentSessionWrapper, command: Record<string, 
       }
     } else if (event.type === "process_exit") finish(CHILD_EXITED);
     else if (event.type === "prompt_result" && commandId !== undefined && event.id === commandId) {
+      if (event.scheduled === true) {
+        finish({});
+        return;
+      }
       // omp finished this prompt with no echo, so none will come. An expanded slash template's context check decides
       // first; once it has nothing left to try, the message may still be in the transcript.
       if (userMessageSeen && text.trimStart().startsWith("/")) {
