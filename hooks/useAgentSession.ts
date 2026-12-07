@@ -522,6 +522,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   // omp's provider usage-limit stage (wrap-up allowance / /slow low priority).
   const [usageLimit, setUsageLimit] = useState<UsageLimitState | undefined>(undefined);
   const [liveScheduledPrompts, setScheduledPrompts] = useState<ScheduledPromptInfo[] | undefined>(undefined);
+  const scheduledRevisionRef = useRef(0);
   // Runtime session modes returned by get_state and changed via RPC
   // (set_interrupt_mode / set_auto_compaction).
   const [interruptMode, setInterruptMode] = useState<"immediate" | "wait">("immediate");
@@ -2591,6 +2592,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const sid = sessionIdRef.current;
       if (!sid) return;
       let cancelled = false;
+      const revision = scheduledRevisionRef.current;
       void fetch(`/api/agent/${encodeURIComponent(sid)}`)
         .then((res) => (res.ok ? res.json() : null))
         .then((data: { state?: AgentStateResponse } | null) => {
@@ -2599,7 +2601,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           setTokensPerSecond(typeof tps === "number" && Number.isFinite(tps) && tps > 0 ? tps : null);
           if (data?.state) {
             setUsageLimit(data.state.usageLimit);
-            setScheduledPrompts(data.state.scheduledPrompts);
+            if (revision === scheduledRevisionRef.current) setScheduledPrompts(data.state.scheduledPrompts);
           }
         })
         .catch(() => {});
@@ -2610,6 +2612,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     const id = setInterval(() => {
       const sid = sessionIdRef.current;
       if (!sid) return;
+      const revision = scheduledRevisionRef.current;
       void fetch(`/api/agent/${encodeURIComponent(sid)}`)
         .then((res) => (res.ok ? res.json() : null))
         .then((data: { state?: AgentStateResponse } | null) => {
@@ -2619,7 +2622,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
           // The usage-limit badge changes per provider response (lane entry, % left).
           if (data?.state) {
             setUsageLimit(data.state.usageLimit);
-            setScheduledPrompts(data.state.scheduledPrompts);
+            if (revision === scheduledRevisionRef.current) setScheduledPrompts(data.state.scheduledPrompts);
           }
           setTokensPerSecond(typeof tps === "number" && Number.isFinite(tps) && tps > 0 ? tps : null);
         })
@@ -3249,6 +3252,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
         setRetryInfo(null);
         break;
       case "scheduled_prompts_update":
+        scheduledRevisionRef.current++;
         setScheduledPrompts(Array.isArray(event.prompts) ? event.prompts as ScheduledPromptInfo[] : []);
         break;
       case "auto_compaction_start":
@@ -4420,13 +4424,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const runScheduledPromptCommand = useCallback(async (type: "cancel_scheduled_prompt" | "send_scheduled_prompt_now", id: number) => {
     const sid = sessionIdRef.current;
     if (!sid) return;
+    scheduledRevisionRef.current++;
+    const removed = liveScheduledPrompts?.find((prompt) => prompt.id === id);
     setScheduledPrompts((prompts) => prompts?.filter((prompt) => prompt.id !== id));
     try {
       await sendAgentCommand(sid, { type, id });
     } catch (error) {
+      if (removed) setScheduledPrompts((prompts) => prompts?.some((prompt) => prompt.id === id) ? prompts : [...(prompts ?? []), removed].sort((a, b) => a.dueAt - b.dueAt));
       addNotice({ type: "error", message: error instanceof Error ? error.message : String(error) });
     }
-  }, [addNotice]);
+  }, [addNotice, liveScheduledPrompts]);
   const cancelScheduledPrompt = useCallback((id: number) => runScheduledPromptCommand("cancel_scheduled_prompt", id), [runScheduledPromptCommand]);
   const sendScheduledPromptNow = useCallback((id: number) => runScheduledPromptCommand("send_scheduled_prompt_now", id), [runScheduledPromptCommand]);
   const sessionScheduledPrompt = session?.scheduledPrompt;
