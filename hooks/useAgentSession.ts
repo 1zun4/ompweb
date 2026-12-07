@@ -4438,7 +4438,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const sendScheduledPromptNow = useCallback((id: number) => runScheduledPromptCommand("send_scheduled_prompt_now", id), [runScheduledPromptCommand]);
   const sessionScheduledPrompt = session?.scheduledPrompt;
   const scheduledPrompt = useMemo(() => {
-    if (liveScheduledPrompts) return liveScheduledPrompts[0] ?? null;
+    if (liveScheduledPrompts) return liveScheduledPrompts.reduce<ScheduledPromptInfo | null>((soonest, prompt) => soonest && soonest.dueAt <= prompt.dueAt ? soonest : prompt, null);
     if (!sessionScheduledPrompt) return null;
     return { dueAt: sessionScheduledPrompt.dueAt, usageReset: sessionScheduledPrompt.usageReset ? { attempt: 1, maxAttempts: 1 } : undefined };
   }, [liveScheduledPrompts, sessionScheduledPrompt]);
