@@ -30,6 +30,7 @@ import * as hostsClusterConfigFileHash from "@/app/api/hosts/cluster-config/file
 import * as hostsClusterConfigManifest from "@/app/api/hosts/cluster-config/manifest/route";
 import * as hostsLink from "@/app/api/hosts/link/route";
 import * as hostsMaintenance from "@/app/api/hosts/maintenance/route";
+import * as hostsResources from "@/app/api/hosts/resources/route";
 import * as hosts from "@/app/api/hosts/route";
 import * as hostsIdCluster from "@/app/api/hosts/[id]/cluster/route";
 import * as hostsIdUpdates from "@/app/api/hosts/[id]/updates/route";
@@ -140,6 +141,7 @@ export const ROUTE_MODULES: Record<string, RouteModule> = {
   "hosts/cluster-config/manifest": hostsClusterConfigManifest,
   "hosts/link": hostsLink,
   "hosts/maintenance": hostsMaintenance,
+  "hosts/resources": hostsResources,
   "hosts": hosts,
   "hosts/[id]/cluster": hostsIdCluster,
   "hosts/[id]/maintenance": hostsIdMaintenance,
