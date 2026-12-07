@@ -2049,7 +2049,7 @@
   "hostResources.memoryShort": "RAM",
   "hostResources.diskShort": "ディスク",
   "hostResources.offline": "オフライン、データなし",
-  "hostResources.notReported": "データがまだありません（このホストの ompweb を更新してください）",
+  "hostResources.notReported": "データがまだありません（古い ompweb は報告しません）",
   "hostResources.notReportedShort": "報告なし",
   "hostResources.measuring": "計測中…",
   "hostResources.cpu": "CPU 使用率",

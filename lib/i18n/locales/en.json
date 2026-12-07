@@ -2094,7 +2094,7 @@
   "hostResources.memoryShort": "RAM",
   "hostResources.diskShort": "DISK",
   "hostResources.offline": "Offline, no readings",
-  "hostResources.notReported": "No readings yet (update ompweb on this host)",
+  "hostResources.notReported": "No readings yet (older ompweb versions do not report them)",
   "hostResources.notReportedShort": "Not reported",
   "hostResources.measuring": "Measuring…",
   "hostResources.cpu": "CPU usage",

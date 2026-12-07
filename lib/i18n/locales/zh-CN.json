@@ -2049,7 +2049,7 @@
   "hostResources.memoryShort": "内存",
   "hostResources.diskShort": "磁盘",
   "hostResources.offline": "离线，无数据",
-  "hostResources.notReported": "尚无数据（请更新此主机上的 ompweb）",
+  "hostResources.notReported": "尚无数据（旧版 ompweb 不会报告）",
   "hostResources.notReportedShort": "未报告",
   "hostResources.measuring": "正在测量…",
   "hostResources.cpu": "CPU 使用率",

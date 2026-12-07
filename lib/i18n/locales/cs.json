@@ -2111,7 +2111,7 @@
   "hostResources.memoryShort": "RAM",
   "hostResources.diskShort": "DISK",
   "hostResources.offline": "Offline, žádné údaje",
-  "hostResources.notReported": "Zatím žádné údaje (aktualizujte ompweb na tomto hostiteli)",
+  "hostResources.notReported": "Zatím žádné údaje (starší ompweb je nehlásí)",
   "hostResources.notReportedShort": "Nehlášeno",
   "hostResources.measuring": "Měření…",
   "hostResources.cpu": "Využití CPU",

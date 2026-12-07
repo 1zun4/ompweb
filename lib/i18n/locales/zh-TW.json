@@ -2094,7 +2094,7 @@
   "hostResources.memoryShort": "記憶體",
   "hostResources.diskShort": "磁碟",
   "hostResources.offline": "離線，無資料",
-  "hostResources.notReported": "尚無資料（請更新此主機上的 ompweb）",
+  "hostResources.notReported": "尚無資料（舊版 ompweb 不會回報）",
   "hostResources.notReportedShort": "未回報",
   "hostResources.measuring": "正在測量…",
   "hostResources.cpu": "CPU 使用率",

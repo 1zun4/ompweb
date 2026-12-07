@@ -72,7 +72,7 @@ export function useHostResources(intervalMs = 5_000): { hosts: HostResourcesRow[
       const current = new AbortController();
       controller = current;
       try {
-        const response = await fetch("/api/hosts/resources", { signal: current.signal });
+        const response = await fetch("/api/hosts/resources", { signal: AbortSignal.any([current.signal, AbortSignal.timeout(15_000)]) });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json() as { hosts?: HostResourcesRow[] };
         if (Array.isArray(data.hosts)) setState({ hosts: data.hosts, failed: false });
@@ -203,6 +203,7 @@ export function HostResourcesDialog({ hostId, onClose }: { hostId: string; onClo
             {row.resources && row.ageMs !== null ? t("hostResources.updated", { seconds: Math.round(row.ageMs / 1000) }) : unavailableText(t, row)}
           </div>
         )}
+        {hosts && failed && <p style={{ margin: "0 0 14px", color: "var(--text-muted)", fontSize: 13 }}>{t("hostResources.loadFailed")}</p>}
         {!hosts ? <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 13 }}>{failed ? t("hostResources.loadFailed") : t("hostResources.loading")}</p>
           : !row ? <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 13 }}>{t("hostResources.unknownHost")}</p>
             : row.resources ? <ResourceDetails resources={row.resources} t={t} /> : null}
@@ -243,7 +244,7 @@ export function HostResourcesBar() {
         <Server size={13} strokeWidth={2} aria-hidden="true" style={{ color: "var(--accent)", flexShrink: 0 }} />
         <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.05em", textTransform: "uppercase", color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</span>
         {low && <TriangleAlert size={13} strokeWidth={2} aria-label={t("hostResources.lowWarning")} style={{ marginLeft: "auto", color: "var(--status-error)", flexShrink: 0 }} />}
-        {!hosts && <span style={{ marginLeft: "auto", fontSize: 10, fontFamily: "var(--font-mono)", color: "var(--text-dim)", fontWeight: 600 }}>{failed ? t("hostResources.unavailable") : t("hostResources.loading")}</span>}
+        {(!hosts || failed) && <span style={{ marginLeft: low ? 0 : "auto", fontSize: 10, fontFamily: "var(--font-mono)", color: "var(--text-dim)", fontWeight: 600 }}>{failed ? t("hostResources.unavailable") : t("hostResources.loading")}</span>}
       </button>
       {hosts && (
         <div className={`accordion-flow${!collapsed ? " is-open" : ""}`} aria-hidden={collapsed} inert={collapsed} style={{ minHeight: 0, flexShrink: 1 }}>
