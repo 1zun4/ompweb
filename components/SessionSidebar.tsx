@@ -7,6 +7,7 @@ import { formatApiError } from "@/lib/i18n/api-error";
 import { DirectoryPicker } from "./DirectoryPicker";
 import { ProjectLaunchConfigDialog } from "./ProjectLaunchConfigDialog";
 import { ProviderUsageBar } from "./ProviderUsageBar";
+import { HostResourcesBar } from "./HostResources";
 import { Tooltip } from "./ui/primitives";
 import { toast } from "./ui/toast";
 import { workspaceKeyOf } from "@/lib/workspace-memory";
@@ -2032,6 +2033,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
         </div>
 
       {/* Provider usage bar — pinned above Settings */}
+      <HostResourcesBar />
       {usageVisible && <ProviderUsageBar onOpenProvider={onOpenProviderSettings} />}
       {/* Pinned footer: Settings */}
       <div style={{ borderTop: "1px solid var(--border)", flexShrink: 0 }}>

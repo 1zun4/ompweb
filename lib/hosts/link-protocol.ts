@@ -6,6 +6,7 @@ import { isValidSessionId } from "../session-file-references-core";
 import { UPLOAD_ID_RE } from "../upload-limits";
 import type { SessionOps } from "./session-ops";
 import type { HostCapacity } from "./capacity";
+import { MAX_HOST_DISKS, type HostResources } from "./resource-types";
 import type { ConfigState } from "./daemon-cluster-config";
 import type { SpawnRequest } from "./host";
 import { isWorkspaceOp, WORKSPACE_OP_PARAMS } from "../workspace-types";
@@ -201,6 +202,7 @@ export type UpMessage =
   | { type: "stats"; seq: number; samples: LinkStatSample[]; invalid?: number }
   /** v8: a fresh resource sample; unsequenced and never retained for replay. */
   | { type: "capacity"; sample: HostCapacity }
+  | { type: "resources"; sample: HostResources }
   /** v10: the daemon's cluster configuration state, at link up, on each change and after each host.json reload, and
    * whether the configuration it holds is this link's server's (`owned`); unsequenced and never retained for replay,
    * but the latest one that found the send window full goes once there is room. */
@@ -317,7 +319,7 @@ export function isHostOp(name: string): name is HostOpName {
 }
 
 const DOWN_TYPES: readonly string[] = ["welcome", "stdin", "kill", "interest", "host_tools", "req", "ping", "pong", "ack"];
-const UP_TYPES: readonly string[] = ["hello", "stdout", "stderr", "exit", "resync", "notifier", "sessions_changed", "omp_version", "channels_changed", "stats", "capacity", "config_state", "res", "upload_ack", "workspace_file", "ping", "pong", "ack"];
+const UP_TYPES: readonly string[] = ["hello", "stdout", "stderr", "exit", "resync", "notifier", "sessions_changed", "omp_version", "channels_changed", "stats", "capacity", "resources", "config_state", "res", "upload_ack", "workspace_file", "ping", "pong", "ack"];
 
 /** `otherDirection`: the types only the other direction decodes; one of those arrived on the wrong way. */
 function unknownMessage(o: Obj, otherDirection: readonly string[]): UnknownMessage {
@@ -450,6 +452,47 @@ function capacitySample(value: unknown): HostCapacity {
   return { effectiveCpus, load1, busyFraction, stealFraction, availableMemoryBytes, activeSessions };
 }
 
+function resourcesSample(value: unknown): HostResources {
+  if (!isObj(value)) fail("resources sample must be an object");
+  const number = (n: unknown, key: string): number => {
+    if (typeof n !== "number" || !Number.isFinite(n) || n < 0) fail(`${key} must be finite and non-negative`);
+    return n;
+  };
+  const count = (o: Obj, key: string): number => number(o[key], key);
+  const optionalCount = (key: string): number | null => value[key] === null ? null : count(value, key);
+  const text = (key: string): string => str(value, key).slice(0, 256);
+  const cpuPercent = optionalCount("cpuPercent");
+  if (cpuPercent !== null && cpuPercent > 100) fail("cpuPercent must be at most 100");
+  const load = value.loadAverage;
+  if (!Array.isArray(load) || load.length > 3) fail("loadAverage must be an array of at most 3");
+  const disks = value.disks;
+  if (!Array.isArray(disks) || disks.length > MAX_HOST_DISKS) fail(`disks must be an array of at most ${MAX_HOST_DISKS}`);
+  const memoryTotalBytes = count(value, "memoryTotalBytes");
+  return {
+    sampledAt: count(value, "sampledAt"),
+    hostname: text("hostname"),
+    platform: text("platform"),
+    arch: text("arch"),
+    release: text("release"),
+    uptimeSeconds: count(value, "uptimeSeconds"),
+    cpuModel: text("cpuModel"),
+    cpuCount: count(value, "cpuCount"),
+    cpuPercent,
+    loadAverage: load.map((n) => number(n, "loadAverage")),
+    memoryTotalBytes,
+    memoryAvailableBytes: Math.min(memoryTotalBytes, count(value, "memoryAvailableBytes")),
+    swapTotalBytes: optionalCount("swapTotalBytes"),
+    swapFreeBytes: optionalCount("swapFreeBytes"),
+    cgroupMemoryLimitBytes: optionalCount("cgroupMemoryLimitBytes"),
+    cgroupMemoryUsedBytes: optionalCount("cgroupMemoryUsedBytes"),
+    disks: disks.map((disk) => {
+      if (!isObj(disk)) fail("disk must be an object");
+      const totalBytes = count(disk, "totalBytes");
+      return { path: str(disk, "path").slice(0, 1024), totalBytes, availableBytes: Math.min(totalBytes, count(disk, "availableBytes")) };
+    }),
+  };
+}
+
 /** One sample's fixed fields, or null when one is missing or out of range. Extra fields are dropped. */
 function statSample(s: unknown): LinkStatSample | null {
   if (!isObj(s)) return null;
@@ -544,6 +587,8 @@ export function decodeUp(line: string): UpMessage | UnknownMessage {
       return stats(o);
     case "capacity":
       return { type: "capacity", sample: capacitySample(o.sample) };
+    case "resources":
+      return { type: "resources", sample: resourcesSample(o.sample) };
     case "config_state":
       return { type: "config_state", state: decodeConfigState(o.state), owned: bool(o, "owned") };
     case "upload_ack": {
