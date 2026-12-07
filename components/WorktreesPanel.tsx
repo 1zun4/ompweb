@@ -75,14 +75,16 @@ export function WorktreesPanel({ ctx, onSelected }: { ctx: WorktreeContext | nul
     if (!hostId || !projectRoot) return;
     const load = ++latestLoad.current;
     try {
-      const res = fetchOrigin
+      const list = () => fetch(`/api/git/branches?${new URLSearchParams({ cwd: projectRoot, hostId })}`, { signal });
+      let res = fetchOrigin
         ? await fetch("/api/git/branches", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: projectRoot, hostId }), signal })
-        : await fetch(`/api/git/branches?${new URLSearchParams({ cwd: projectRoot, hostId })}`, { signal });
+        : await list();
+      if (res.status === 501 && fetchOrigin) res = await list();
       const data = await res.json().catch(() => ({})) as Partial<GitBranches> & { error?: string; code?: string };
-      if (load !== latestLoad.current || (res.status === 501 && !fetchOrigin)) return;
+      if (load !== latestLoad.current || res.status === 501) return;
       if (!res.ok || !data.branches) throw new Error(formatApiError({ ...data, error: data.error ?? `HTTP ${res.status}` }));
       setListing({ branches: data.branches, fetchError: data.fetchError ?? null });
-      if (data.fetchError) setError(data.fetchError);
+      if (fetchOrigin || data.fetchError) setError(data.fetchError ?? null);
     } catch (e) {
       if (load === latestLoad.current && !signal?.aborted) throw e;
     }
