@@ -250,7 +250,7 @@ export function ProviderUsageBar({ onOpenProvider }: { onOpenProvider?: (provide
       });
   };
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(new Set());
   const [editingKey, setEditingKey] = useState<string | null>(null);
   const clickTimer = useRef<number | undefined>(undefined);
   // The first render must match the server, where localStorage is unavailable,
@@ -266,7 +266,7 @@ export function ProviderUsageBar({ onOpenProvider }: { onOpenProvider?: (provide
   }, []);
 
   const update = async (account: ProviderUsageAccount, label: string, change: AccountChange) => {
-    setBusyKey(account.key);
+    setBusyKeys((keys) => new Set(keys).add(account.key));
     try {
       const response = await fetch("/api/provider-usage/accounts", {
         method: "PATCH",
@@ -281,7 +281,11 @@ export function ProviderUsageBar({ onOpenProvider }: { onOpenProvider?: (provide
     } catch (cause) {
       toast.error(t("providerUsage.updateFailed", { account: label, error: cause instanceof Error ? cause.message : String(cause) }));
     } finally {
-      setBusyKey(null);
+      setBusyKeys((keys) => {
+        const next = new Set(keys);
+        next.delete(account.key);
+        return next;
+      });
     }
   };
 
@@ -504,7 +508,7 @@ export function ProviderUsageBar({ onOpenProvider }: { onOpenProvider?: (provide
                           account={account}
                           label={label}
                           defaultLimit={defaultLimit}
-                          busy={busyKey === key}
+                          busy={busyKeys.has(key)}
                           onChange={(change) => void update(account, label, change)}
                           onOpenProvider={onOpenProvider}
                           t={t}

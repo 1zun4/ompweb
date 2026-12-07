@@ -206,3 +206,27 @@ test("paused accounts can be resumed during a quota outage and logout reloads th
   assert.equal(screen.queryByText("Main Claude"), null);
   assert.ok(screen.getByText("Second Claude"));
 });
+
+test("an account stays busy until its own update finishes", async (t) => {
+  window.localStorage.setItem("omp-web:provider-usage-collapsed", "false");
+  const accounts = makeSnapshot().accounts.slice(0, 2).map((account) => ({ ...account, paused: true }));
+  const pending = new Map();
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    if (init?.method === "PATCH") {
+      const { credentialId } = JSON.parse(init.body);
+      await new Promise((resolve) => pending.set(credentialId, resolve));
+      return Response.json({ ok: true });
+    }
+    return Response.json(makeSnapshot({ accounts }));
+  });
+
+  await act(async () => { render(createElement(ProviderUsageBar)); });
+  fireEvent.keyDown(screen.getByText("Main Claude").closest("[role='button']"), { key: "Enter" });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Resume Main Claude" })); });
+  fireEvent.keyDown(screen.getByText("Second Claude").closest("[role='button']"), { key: "Enter" });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Resume Second Claude" })); });
+  await act(async () => { pending.get(1)(); });
+  assert.equal(screen.getByRole("button", { name: "Resume Second Claude" }).disabled, true);
+  await act(async () => { pending.get(2)(); });
+  assert.equal(screen.getByRole("button", { name: "Resume Second Claude" }).disabled, false);
+});
