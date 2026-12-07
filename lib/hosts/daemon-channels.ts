@@ -537,7 +537,7 @@ export class ChannelTable {
       || !prompts.every((prompt): prompt is { dueAt: number; usageReset?: unknown } => isRecord(prompt) && typeof prompt.id === "number" && Number.isFinite(prompt.id)
         && typeof prompt.dueAt === "number" && Number.isFinite(prompt.dueAt) && (prompt.usageReset === undefined || isRecord(prompt.usageReset)))) return;
     const soonest = prompts.reduce<{ dueAt: number; usageReset?: unknown } | undefined>((best, prompt) => best && best.dueAt <= prompt.dueAt ? best : prompt, undefined);
-    const launch = { ...channel.launch }; delete launch.configVersion;
+    const launch = { ...channel.launch }; delete launch.configVersion; delete launch.creationId;
     this.deps.scheduledPrompt?.({ sessionId, launch }, soonest ? { dueAt: soonest.dueAt, usageReset: soonest.usageReset !== undefined } : null);
   }
   async wake(entry: HostResumeEntry): Promise<void> {
