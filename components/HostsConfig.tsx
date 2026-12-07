@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { Copy, Pencil, Plus, Trash2 } from "lucide-react";
+import { Copy, Gauge, Pencil, Plus, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/field";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/primitives";
 import { ToggleSwitch } from "@/components/ui/ToggleSwitch";
@@ -14,6 +14,7 @@ import { useI18n } from "@/lib/i18n";
 import { LOCAL_HOST_ID } from "@/lib/project-ordering";
 import { useHostRows } from "@/hooks/useHostRows";
 import { HOST_STATUS_COLOR, hostName, hostStatusText, isLocalRow, localInstallCommand } from "./host-status";
+import { HostResourcesDialog } from "./HostResources";
 import { HostUpdates } from "./HostUpdates";
 
 type Dialogs = { kind: "add" } | { kind: "rename"; host: HostRow } | { kind: "renameCluster"; pool: HostPool } | null;
@@ -189,6 +190,7 @@ const joinBlock = (row: HostRow) => clusterJoinBlock({ status: row.status, ompVe
 
 function HostCard({ host, cluster, onRename, onRevoke, onShare, onJoin, onLeave }: { host: HostRow; cluster: ClusterState; onRename: () => void; onRevoke: () => void; onShare: () => void; onJoin: () => void; onLeave: () => void }) {
   const { t } = useI18n();
+  const [resourcesOpen, setResourcesOpen] = useState(false);
   const name = hostName(t, host);
   const linked = "allowAgentStart" in host ? host : null;
   const member = isClusterMember(cluster.pools, host.id);
@@ -280,6 +282,9 @@ function HostCard({ host, cluster, onRename, onRevoke, onShare, onJoin, onLeave 
             {member && <span id={forcedId} style={{ fontSize: 11, color: "var(--text-dim)", maxWidth: 200 }}>{t("hostsConfig.shareForced")}</span>}
           </div>
         )}
+        <button type="button" className="ui-focus-ring" aria-label={t("hostResources.openFor", { host: name })} style={{ ...buttonStyle, display: "inline-flex", alignItems: "center", gap: 5 }} onClick={() => setResourcesOpen(true)}>
+          <Gauge size={13} aria-hidden="true" />{t("hostResources.open")}
+        </button>
         <button type="button" className="ui-focus-ring" aria-label={t("hostsConfig.renameAria", { name })} style={{ ...buttonStyle, display: "inline-flex", alignItems: "center", gap: 5 }} onClick={onRename}>
           <Pencil size={13} aria-hidden="true" />{t("hostsConfig.rename")}
         </button>
@@ -290,6 +295,7 @@ function HostCard({ host, cluster, onRename, onRevoke, onShare, onJoin, onLeave 
         )}
       </div>
       <HostUpdates host={host} />
+      {resourcesOpen && <HostResourcesDialog hostId={host.id} onClose={() => setResourcesOpen(false)} />}
     </li>
   );
 }
