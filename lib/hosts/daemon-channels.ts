@@ -72,6 +72,7 @@ export class ChannelTable {
   private readonly exitedHandoffs = new Map<string, Channel>();
   /** Session ids reserved by an in-flight move on this host, until unpack/retirement/discard or link drop. */
   private readonly moving = new Map<string, { transfer: string; linkId: string; timer: NodeJS.Timeout }>();
+  private readonly drops = new Map<string, number>();
   private spawningCount = 0;
   private commandId = 0;
   private stopped = false;
@@ -512,6 +513,7 @@ export class ChannelTable {
     for (const owner of channel.commands.values()) if (owner.link?.id === link.id) owner.link = null;
   }
   linkDown(link: DaemonLink): void {
+    this.drops.set(link.id, this.linkDrops(link) + 1);
     this.releaseMovesForLink(link.id);
     for (const channel of this.channels.values()) {
       channel.lifecycle?.linkDown(link.id); channel.shared?.linkChanged();
@@ -563,14 +565,19 @@ export class ChannelTable {
       return [entries[index]];
     });
   }
-  reserveMove(link: DaemonLink, sessionId: string, transfer: string, ttlMs = 10 * 60_000): void {
+  linkDrops(link: DaemonLink): number {
+    return this.drops.get(link.id) ?? 0;
+  }
+  reserveMove(link: DaemonLink, sessionId: string, transfer: string, drops = this.linkDrops(link)): boolean {
+    if (!link.isUp() || this.goneLinks.has(link.id) || this.linkDrops(link) !== drops) return false;
     const existing = this.moving.get(sessionId);
     if (existing) clearTimeout(existing.timer);
     const timer = setTimeout(() => {
       if (this.moving.get(sessionId)?.transfer === transfer) this.moving.delete(sessionId);
-    }, ttlMs);
+    }, 10 * 60_000);
     timer.unref?.();
     this.moving.set(sessionId, { transfer, linkId: link.id, timer });
+    return true;
   }
   releaseMove(transfer: string): void {
     for (const [sessionId, entry] of this.moving) {

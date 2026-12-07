@@ -467,10 +467,12 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       // omp writes a live session's file: refuse a running session instead of stopping it; an idle child stops first.
       case "packSession": {
         if (typeof args.id !== "string") throw new HostOpError(400, "invalid_request", "Invalid session id");
+        const drops = channels.linkDrops(link);
         return channels.mutateSession<unknown>(args.id, async (id) => {
           const packed = await sessionOps.packSession(id);
-          if (packed.ok) channels.reserveMove(link, id, packed.value.transfer);
-          return packed;
+          if (!packed.ok || channels.reserveMove(link, id, packed.value.transfer, drops)) return packed;
+          await sessionOps.discardSessionPack(packed.value.transfer);
+          return { ok: false, status: 409, code: "move_reservation_lost", error: "The link dropped while the session was packed; start the move again" };
         }, { refuseRunning: true });
       }
       case "finishSessionMove": {
@@ -489,6 +491,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         }
       }
       case "unpackSession": {
+        const drops = channels.linkDrops(link);
         let result: unknown;
         try {
           result = await sessionOps.unpackSession(args.transfer as string, args.cwd as string, args.move as Parameters<typeof sessionOps.unpackSession>[2]);
@@ -497,7 +500,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         }
         if (isRecord(result) && result.ok === true) {
           if (typeof args.transfer === "string" && isRecord(args.move) && args.move.from !== null && isRecord(result.value) && typeof result.value.sessionId === "string") {
-            channels.reserveMove(link, result.value.sessionId, args.transfer);
+            channels.reserveMove(link, result.value.sessionId, args.transfer, drops);
           }
           sessionsChanged();
         }
