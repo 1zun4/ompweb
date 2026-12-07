@@ -59,7 +59,7 @@ async function prepareOmpBuild(): Promise<void> {
 	const sourceDir = path.join(runnerDir, "vendor", "omp");
 
 	function patchSource(cwd: string): void {
-		for (const name of ["session-host"]) {
+		for (const name of ["session-host", "broker-retry-after-usage"]) {
 			const patch = path.join(runnerDir, "patches", `${name}.patch`);
 			const applied = Bun.spawnSync(["git", "apply", "--recount", "--reverse", "--check", patch], {
 				cwd, stdio: ["ignore", "pipe", "pipe"],
