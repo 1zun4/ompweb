@@ -8,6 +8,7 @@ import { ProjectPathError } from "../project-registry";
 import { isValidSessionId } from "../session-file-references-core";
 import { isRecord } from "../type-guards";
 import { sampleHostCapacity } from "./capacity";
+import { sampleHostResources } from "./resources";
 import type { HostControlCommand, HostControlStatus } from "./host-control";
 import { readHostLinks, readHostLogin, type HostLink } from "./host-login";
 import { DaemonLink, dialable, nextRedialDelay } from "./daemon-link";
@@ -252,7 +253,14 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     if (!linked) return;
     const sample = sampleHostCapacity(channels.activeTurns);
     if (sample) for (const link of links.values()) link.report({ type: "capacity", sample });
+    if (sampling) return;
+    sampling = true;
+    void sampleHostResources()
+      .then((resources) => { if (!stopped) for (const link of links.values()) link.report({ type: "resources", sample: resources }); })
+      .catch(() => {})
+      .finally(() => { sampling = false; });
   }
+  let sampling = false;
   const capacityTimer = setInterval(reportCapacity, 5_000); capacityTimer.unref?.();
 
   function sessionsChanged(): void {
