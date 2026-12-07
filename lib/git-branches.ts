@@ -1,4 +1,5 @@
 import type { BranchUpdate, GitBranch, GitBranches } from "./git-types";
+import { projectIdentityKey } from "./paths";
 import { extractGitError, fetchBranch, git, listWorktrees } from "./worktree";
 
 const AUTO_UPDATE_KEY = "ompwebAutoUpdate";
@@ -69,10 +70,11 @@ export async function setBranchAutoUpdate(cwd: string, branch: string, enabled: 
 }
 
 export function updateBranch(cwd: string): Promise<BranchUpdate | null> {
-  let update = updating.get(cwd);
+  const key = projectIdentityKey(cwd);
+  let update = updating.get(key);
   if (!update) {
-    update = mergeUpstream(cwd).finally(() => updating.delete(cwd));
-    updating.set(cwd, update);
+    update = mergeUpstream(cwd).finally(() => updating.delete(key));
+    updating.set(key, update);
   }
   return update;
 }
@@ -86,7 +88,7 @@ async function mergeUpstream(cwd: string): Promise<BranchUpdate | null> {
   } catch { return null; }
   const upstream = `origin/${branch}`;
   const outcome = (status: BranchUpdate["status"], detail = "", files: string[] = []): BranchUpdate =>
-    ({ branch, upstream, status, files, detail: detail.split("\n")[0].slice(0, 300) });
+    ({ branch, upstream, status, files, detail: detail.split("\n")[0].replace(/[\p{Cc}\p{Cf}]/gu, "").slice(0, 300) });
   try { await fetchBranch(cwd, branch); }
   catch (error) {
     const detail = extractGitError(error);
@@ -113,8 +115,8 @@ export function branchUpdateNote(update: BranchUpdate): string {
     case "updated": return `[ompweb] \`${branch}\` was updated from \`${upstream}\` before this run.`;
     case "conflict": return `[ompweb] Before this run, merging \`${upstream}\` into \`${branch}\` conflicted in:\n\n${update.files.map((file) => `- ${file}`).join("\n")}\n\nThe merge was aborted and the working tree is as it was. ${yourself} Resolve these conflicts as part of it.`;
     case "dirty": return `[ompweb] \`${branch}\` was not updated from \`${upstream}\` before this run: the working tree has uncommitted changes. Commit them first. ${yourself}`;
-    case "fetch_failed": return `[ompweb] \`${branch}\` was not updated from \`${upstream}\` before this run: git fetch failed (${update.detail}). The branch may be behind origin.`;
-    case "merge_failed": return `[ompweb] \`${branch}\` was not updated from \`${upstream}\` before this run: git merge failed (${update.detail}). The working tree is as it was. ${yourself}`;
-    case "abort_failed": return `[ompweb] Before this run, merging \`${upstream}\` into \`${branch}\` failed.${conflicts}Undoing it with \`git merge --abort\` failed too (${update.detail}), so the working tree may hold a half-finished merge. Run \`git status\` first and finish or abort that merge; do not rebase or force-push.`;
+    case "fetch_failed": return `[ompweb] \`${branch}\` was not updated from \`${upstream}\` before this run: git fetch failed: ${JSON.stringify(update.detail)}. The branch may be behind origin.`;
+    case "merge_failed": return `[ompweb] \`${branch}\` was not updated from \`${upstream}\` before this run: git merge failed: ${JSON.stringify(update.detail)}. The working tree is as it was. ${yourself}`;
+    case "abort_failed": return `[ompweb] Before this run, merging \`${upstream}\` into \`${branch}\` failed.${conflicts}Undoing it with \`git merge --abort\` failed too: ${JSON.stringify(update.detail)}, so the working tree may hold a half-finished merge. Run \`git status\` first and finish or abort that merge; do not rebase or force-push.`;
   }
 }
