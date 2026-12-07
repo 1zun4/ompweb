@@ -71,14 +71,18 @@ export function useHostResources(intervalMs = 5_000): { hosts: HostResourcesRow[
       if (document.visibilityState !== "visible") return;
       const current = new AbortController();
       controller = current;
+      let timedOut = false;
+      const deadline = window.setTimeout(() => { timedOut = true; current.abort(); }, 15_000);
       try {
-        const response = await fetch("/api/hosts/resources", { signal: AbortSignal.any([current.signal, AbortSignal.timeout(15_000)]) });
+        const response = await fetch("/api/hosts/resources", { signal: current.signal });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json() as { hosts?: HostResourcesRow[] };
         if (Array.isArray(data.hosts)) setState({ hosts: data.hosts, failed: false });
       } catch {
-        if (current.signal.aborted) return;
+        if (current.signal.aborted && !timedOut) return;
         setState((previous) => ({ ...previous, failed: true }));
+      } finally {
+        window.clearTimeout(deadline);
       }
       timer = window.setTimeout(() => void load(), intervalMs);
     };
