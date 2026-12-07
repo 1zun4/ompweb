@@ -9,6 +9,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 ### Added
 
 - **Native clients can search the messages of every session on this machine.** `GET /api/sessions/messages/search?q=&limit=&cursor=` scans the session transcripts of the omp-web server's own machine newest-first and answers `{ results, partial, cursor, scannedFiles, scannedBytes, skippedFiles }` plus `scope: "local"`, so a client never presents an empty answer as a global result. Sessions of linked hosts are not searched. Each request is bounded — result count, per-file and total bytes, and a 5-second budget that now also covers the session listing — and answers `partial: true` with an opaque cursor for the next slice. A cursor belongs to the listing snapshot its first page installed, so a pagination run neither skips nor repeats a session when the corpus changes underneath it or another client searches at the same time; a run whose snapshot expired (idle for five minutes, evicted by newer runs, or issued before a server restart) answers `409 cursor_expired` and the client starts over. Files above 64 MiB and lines above 1 MiB are skipped, and at most two scans run per process (`429` + `Retry-After` beyond that). The capability flag `messageSearch` is advertised by `GET /api/app-info` together with the route.
+- **Continue automatically when a usage limit resets.** A turn that stops on a usage limit continues on its own once the limit resets, also after the session's process was stopped or the host restarted. A banner shows when, with **Continue now** and **Cancel**, and the sidebar marks waiting sessions. At most three continuations in a row; any message you send cancels the wait. Resets more than 24 hours away are not waited for. Turn it off in Settings → Agent & Intelligence → Automatic Retry.
 
 ## [v0.8.0] - 2026-12-02
 
@@ -25,7 +26,6 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 - **Answer a pending dialog from the notification.** When omp asks a question while you are away, you can answer it from the notification instead of opening the chat (#414).
 - **A Browse button that opens the OS folder dialog.** The working-directory picker now opens the operating system's folder dialog (#544).
 - **An active-toolset badge and a restricted-session banner.** The composer shows which toolset the session is using, and sessions whose tools are restricted show a banner (#356, #566).
-- **Continue automatically when a usage limit resets.** A turn that stops on a usage limit continues on its own once the limit resets, also after the session's process was stopped or the host restarted. A banner shows when, with **Continue now** and **Cancel**, and the sidebar marks waiting sessions. At most three continuations in a row; any message you send cancels the wait. Resets more than 24 hours away are not waited for. Turn it off in Settings → Agent & Intelligence → Automatic Retry.
 
 ### Changed
 
