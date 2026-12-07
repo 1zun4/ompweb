@@ -2473,7 +2473,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       <div style={{ maxWidth: CHAT_COLUMN_MAX_WIDTH, margin: "0 auto" }}>
         <ModelErrorBanner error={modelError} />
         <ComposerModeStatus goal={activeGoal} plan={activePlan} />
-        <ScheduledPromptBanner prompt={scheduledPrompt} onCancel={onCancelScheduledPrompt} onSendNow={onSendScheduledPromptNow} />
+        <ScheduledPromptBanner prompt={scheduledPrompt} onCancel={onCancelScheduledPrompt} onSendNow={submissionBlocked ? undefined : onSendScheduledPromptNow} />
         {/* Retry banner */}
         {retryInfo && (() => {
           const remainingSec = (retryInfo.delayMs !== undefined && retryInfo.startedAt !== undefined)
