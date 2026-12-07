@@ -11,24 +11,27 @@ type SessionWakesDeps = { wake(entry: SessionWake): Promise<void>; changed(): vo
 
 const MAX_DELAY_MS = 2 ** 31 - 1;
 const MAX_WAKE_ATTEMPTS = 10;
+const MAX_WAKES = 30;
 
 export class SessionWakes {
   private readonly path: string;
   private readonly root: string;
   private entries = new Map<string, SessionWake>();
-  private readonly retries = new Map<string, { at: number; count: number }>();
+  private readonly retries = new Map<string, { at: number; count: number; total: number }>();
   private readonly inFlight = new Set<string>();
   private timer?: NodeJS.Timeout;
   private invalid = false;
   private stopped = false;
   private readonly retryMs: number;
   private readonly maxAttempts: number;
+  private readonly maxWakes: number;
 
-  constructor(private readonly deps: SessionWakesDeps, options: { path?: string; sessionsRoot?: string; retryMs?: number; maxAttempts?: number } = {}) {
+  constructor(private readonly deps: SessionWakesDeps, options: { path?: string; sessionsRoot?: string; retryMs?: number; maxAttempts?: number; maxWakes?: number } = {}) {
     this.path = options.path ?? join(getAgentDir(), "omp-web", "session-wakes.json");
     this.root = options.sessionsRoot ?? getSessionsDir();
     this.retryMs = options.retryMs ?? 60_000;
     this.maxAttempts = options.maxAttempts ?? MAX_WAKE_ATTEMPTS;
+    this.maxWakes = options.maxWakes ?? MAX_WAKES;
   }
 
   load(): void {
@@ -136,25 +139,32 @@ export class SessionWakes {
       this.inFlight.delete(entry.sessionId);
       if (this.stopped) return;
       if (this.entries.get(entry.sessionId) === entry) {
-        this.retries.set(entry.sessionId, { at: Date.now() + this.retryMs, count: 0 });
+        const total = (this.retries.get(entry.sessionId)?.total ?? 0) + 1;
+        if (total >= this.maxWakes) this.giveUp(entry, `gave up waking session ${entry.sessionId} after ${total} wakes left it pending`);
+        else this.retries.set(entry.sessionId, { at: Date.now() + this.retryMs, count: 0, total });
       }
     } catch (error) {
       this.inFlight.delete(entry.sessionId);
       if (this.stopped) return;
       if (this.entries.get(entry.sessionId) === entry) {
-        const count = (this.retries.get(entry.sessionId)?.count ?? 0) + 1;
-        if (count >= this.maxAttempts) {
-          this.entries.delete(entry.sessionId);
-          this.retries.delete(entry.sessionId);
-          this.flush();
-          this.deps.changed();
-          this.deps.log(`gave up waking session ${entry.sessionId} after ${count} attempts: ${String(error)}`);
+        const retry = this.retries.get(entry.sessionId);
+        const count = (retry?.count ?? 0) + 1, total = (retry?.total ?? 0) + 1;
+        if (count >= this.maxAttempts || total >= this.maxWakes) {
+          this.giveUp(entry, `gave up waking session ${entry.sessionId} after ${count} attempts: ${String(error)}`);
         } else {
-          this.retries.set(entry.sessionId, { at: Date.now() + this.retryMs, count });
+          this.retries.set(entry.sessionId, { at: Date.now() + this.retryMs, count, total });
           this.deps.log(`could not wake session ${entry.sessionId}: ${String(error)}`);
         }
       }
     }
     this.arm();
+  }
+
+  private giveUp(entry: SessionWake, message: string): void {
+    this.entries.delete(entry.sessionId);
+    this.retries.delete(entry.sessionId);
+    this.flush();
+    this.deps.changed();
+    this.deps.log(message);
   }
 }
