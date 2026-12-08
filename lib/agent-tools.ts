@@ -54,18 +54,12 @@ export const AGENT_TOOL_DEFINITIONS: HostToolDefinition[] = [
   {
     name: "send_to_session",
     description:
-      "Send a message to another omp-web session by ID. If the target is not running it is resumed first, as when a user opens it. Delivered messages carry trusted source metadata and explicitly tell the receiving agent they were not typed by the user.",
+      "Send a message to another omp-web session by ID. If the target is not running it is resumed first, as when a user opens it. An idle target starts a new turn with it; a running target gets it as a steer of its current turn. Delivered messages carry trusted source metadata and explicitly tell the receiving agent they were not typed by the user.",
     parameters: {
       type: "object",
       properties: {
         sessionId: { type: "string", description: "Target session ID (see list_sessions)." },
         message: { type: "string", description: "Message to deliver to the target session." },
-        delivery: {
-          type: "string",
-          description:
-            "How to deliver while the target is running: \"prompt\" starts a new turn (only when the target is idle), \"steer\" steers the running turn, \"followUp\" queues after it. Defaults to \"prompt\".",
-          enum: ["prompt", "steer", "followUp"],
-        },
         wait: {
           type: "boolean",
           description:
@@ -116,11 +110,9 @@ export interface AgentToolCreateSessionInput {
 
 export interface AgentToolDeliverInput {
   sessionId: string;
-  /** Already sender-attributed by executeAgentTool. */
-  message: string;
   clientMessageId: string;
-  origin: MessageOrigin;
-  delivery: "prompt" | "steer" | "followUp";
+  /** The sender-attributed message and its origin for the delivery deliver picks. */
+  attribute(delivery: AgentToolDeliverResult["delivery"]): { message: string; origin: MessageOrigin };
   wait: boolean;
   waitTimeoutMs: number;
   /**
@@ -157,6 +149,8 @@ export interface AgentToolSessionOps {
   deliver(input: AgentToolDeliverInput): Promise<AgentToolDeliverResult>;
   /** The host a session lives on; null when no host has it. */
   sessionHostId(sessionId: string): Promise<string | null>;
+  /** The `agentMessagesUnasked` setting. */
+  messagesUnasked(): boolean;
   /** The GitHub tools' `gh` runner, host list and write setting. */
   github: GithubToolOps;
 }
@@ -301,7 +295,7 @@ function sourceRef(ctx: AgentToolContext): SessionOriginRef {
 }
 
 function sessionOrigin(
-  ctx: AgentToolContext,
+  from: SessionOriginRef,
   tool: "send_to_session" | "new_session",
   delivery: "prompt" | "steer" | "followUp",
 ): MessageOrigin {
@@ -309,7 +303,7 @@ function sessionOrigin(
     v: 1,
     kind: "session",
     sentAt: new Date().toISOString(),
-    session: { ...sourceRef(ctx), tool, delivery },
+    session: { ...from, tool, delivery },
   };
 }
 
@@ -359,13 +353,6 @@ function parseModel(args: Record<string, unknown>): { provider?: string; modelId
     throw new Error("Agent tool arguments \"provider\" and \"modelId\" must be provided together.");
   }
   return { provider, modelId };
-}
-
-function parseDelivery(args: Record<string, unknown>): "prompt" | "steer" | "followUp" {
-  const delivery = args.delivery;
-  if (delivery === undefined || delivery === null) return "prompt";
-  if (delivery === "prompt" || delivery === "steer" || delivery === "followUp") return delivery;
-  throw new Error("Agent tool argument \"delivery\" must be \"prompt\", \"steer\", or \"followUp\".");
 }
 
 function parseWait(args: Record<string, unknown>): { wait: boolean; waitTimeoutMs: number } {
@@ -454,7 +441,8 @@ export async function executeAgentTool(
     const requestedHost = optionalString(record, "host");
     const host = resolveHost(ops.listHosts(), requestedHost ?? ctx.sourceHostId);
     if (shareWorkspace && host.id !== ctx.sourceHostId) throw new Error("shareWorkspace requires the calling session's host.");
-    const origin = prompt ? sessionOrigin(ctx, "new_session", "prompt") : undefined;
+    const from = sourceRef(ctx);
+    const origin = prompt ? sessionOrigin(from, "new_session", "prompt") : undefined;
     let declined = false;
     let declinedHost: AgentToolHost | undefined;
     let created: AgentToolCreateSessionResult;
@@ -473,7 +461,7 @@ export async function executeAgentTool(
         if (startsUnasked(target, ctx.sourceHostId)) return true;
         const allowed = await ctx.confirm(`Start a session on ${target.label} in ${cwd}?`, {
           kind: "new_session",
-          from: sourceRef(ctx),
+          from,
           host: { id: target.id, label: target.label },
           cwd,
           name: name ?? null,
@@ -498,16 +486,16 @@ export async function executeAgentTool(
   }
 
   // send_to_session
-  ctx.guard.checkRate(ctx.sourceSessionId);
+  const from = sourceRef(ctx);
+  ctx.guard.checkRate(from.id);
   const sessionId = parseSessionId(requiredString(record, "sessionId"));
-  if (sessionId === ctx.sourceSessionId) {
+  if (sessionId === from.id) {
     throw new Error("Agent tool \"send_to_session\" cannot target the calling session itself.");
   }
   const message = requiredString(record, "message");
   checkMessageLength(message, "message");
-  const delivery = parseDelivery(record);
   const { wait, waitTimeoutMs } = parseWait(record);
-  ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
+  ctx.guard.checkChainDepth(from.id, ctx.maxChainDepth);
   const sessions = await ops.listSessions();
   const targetSession = sessions.find((session) => session.id === sessionId);
   const hosts = ops.listHosts();
@@ -523,15 +511,14 @@ export async function executeAgentTool(
   } : null;
   // A remote agent reaching a session on another machine asks first, as new_session does.
   if (ctx.sourceHostId !== "local" && targetHostId !== ctx.sourceHostId
-    && !(targetHost && startsUnasked(targetHost, ctx.sourceHostId))) {
+    && !(targetHost && startsUnasked(targetHost, ctx.sourceHostId)) && !ops.messagesUnasked()) {
     const sourceLabel = hosts.find((host) => host.id === ctx.sourceHostId)?.label ?? ctx.sourceHostLabel;
     const allowed = await ctx.confirm(
       `Send a message from a session on ${sourceLabel} to session ${sessionId} on ${targetHost?.label ?? targetHostId}?`,
       {
         kind: "send_to_session",
-        from: sourceRef(ctx),
+        from,
         to: targetRef,
-        delivery,
         message,
       },
     );
@@ -539,23 +526,23 @@ export async function executeAgentTool(
       return {
         accepted: false, declined: true, targetSessionId: sessionId,
         targetSessionName: targetSession?.name ?? null, targetSession: targetRef,
-        delivery, waited: false, responseText: null,
+        waited: false, responseText: null,
       };
     }
   }
-  const origin = sessionOrigin(ctx, "send_to_session", delivery);
   let recorded = false;
   const recordHop = () => {
     if (recorded) return;
     recorded = true;
-    ctx.guard.recordDelivery(ctx.sourceSessionId, sessionId);
+    ctx.guard.recordDelivery(from.id, sessionId);
   };
   const result = await ops.deliver({
     sessionId,
-    message: `${formatSessionOriginHeader(origin)}\n\n${message}`,
     clientMessageId: randomUUID(),
-    origin,
-    delivery,
+    attribute: (delivery) => {
+      const origin = sessionOrigin(from, "send_to_session", delivery);
+      return { message: `${formatSessionOriginHeader(origin)}\n\n${message}`, origin };
+    },
     wait,
     waitTimeoutMs,
     onAccepted: recordHop,

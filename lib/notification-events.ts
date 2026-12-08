@@ -337,7 +337,7 @@ export function buildNotificationDialog(frame: Record<string, unknown>): Notific
 function notificationDialogFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
   const method = typeof frame.method === "string" ? frame.method : "";
   const args = Array.isArray(frame.args) ? frame.args : [];
-  // A server-owned confirm renders from/to/delivery/host/cwd in `serverPayload`
+  // A server-owned confirm renders from/to/host/cwd in `serverPayload`
   // (ExtensionDialog's ServerConfirmBody). The notification contract has no
   // field for them, so carrying only the message would still approve a decision
   // the user cannot see in full: omit the dialog and open the session.
@@ -437,6 +437,7 @@ export function createNotificationDetector(): Detect {
       case "notice": {
         const source = str(frame.source);
         const message = str(frame.message);
+        if (source === "usage-reset" && message) return [{ ...base, type: "error", detail: message }];
         if (!source || !message || !MODEL_SWITCH_NOTICE_SOURCES.has(source)) return [];
         return [{ ...base, type: "modelSwitch", detail: message }];
       }

@@ -185,6 +185,7 @@ lib/
     link-protocol.ts   link messages, codec, binary blob frames, close codes, size limits, `HOST_OP_NAMES`, `SeqWindow`/`Outbox`, `LinkSender`/`PartJoiner` (pieces, fair sending)
     hub.ts             main side: the link's upgrade and `websocket` handler (`handleLinkUpgrade`, `hostLinkSocket`), `RemoteHost`, `getHost`, `listHosts`, adoption of live children (`reattach`/`adopt`), orphans, `freezeHostLinks`, `hosts` change events
     daemon.ts          daemon side: `runHostDaemon` (reconnect, buffering, op dispatch, hello with each child's `{sessionId, cwd, pending}`; follows a `host.json` url or token change when a dial fails; loopback redials at most 3 s apart)
+    session-wakes.ts   daemon side: `SessionWakes`, each session's next scheduled prompt (`omp-web/session-wakes.json`); starts a stopped session's omp when it is due, `listSessions` adds `scheduledPrompt`
     pending-requests.ts daemon side: `PendingRequests`, a channel's still-open blocking requests and current session id for the hello
     daemon-broker.ts   daemon side: the loopback forwarder that gives a sharing host's omp processes `OMP_AUTH_BROKER_URL`/`OMP_AUTH_BROKER_TOKEN` (`credentialsEnv`); forwards to the link's server with the link's host token
     registry.ts        `<agent dir>/omp-web/hosts.json`: create/update/revoke, token hashing and lookup; the `local` record (`rotateLocalHostToken`, `customLocalLabel`)
@@ -388,6 +389,12 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   parameters in `omp-web/host-running.json`; the daemon resumes them once after
   its restart. Web-server restarts just rejoin. The first v6 → v7 daemon upgrade
   requires a quiescent host: the old daemon has no recovery manifest.
+- **Scheduled prompts:** the runner fires its scheduled prompts (usage-limit
+  continuations) only while it runs. The daemon keeps each session's soonest
+  one from `scheduled_prompts_update` (`lib/hosts/session-wakes.ts`) and, when
+  it is due and the session has no channel, starts its omp without a prompt
+  (`ChannelTable.wake`); the runner fires overdue prompts itself. A failed
+  start retries after a minute and gives up after 10 attempts.
 - The per-web-server recovery mechanism below runs only for a transport without `hostOwnedLifecycle`.
 - Off by default (`autoResumeSessions` in `omp-web-settings.json`). When on,
   `notifyRunningChange()` keeps `omp-web-interrupted-sessions-<pid>.json` in
@@ -761,7 +768,10 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   a server-owned `confirm` through the normal extension-UI path
   (`confirmFromServer`). Local callers never ask for this machine. A remote
   caller asks before any other host unless that host allows agent starts, and
-  always before this machine, for `new_session` and `send_to_session` alike.
+  always before this machine, for `new_session` and `send_to_session` alike;
+  `agentMessagesUnasked` (Settings → System) turns that off for
+  `send_to_session`. `send_to_session` picks the delivery from the target's
+  state: a prompt when it is idle, a steer while it runs.
 - **Message origin.** Messages created by `send_to_session`, a `new_session`
   first prompt, or the GitHub watcher remain native user messages for model
   authority, but carry server-authored `origin` metadata. The runner stores it
