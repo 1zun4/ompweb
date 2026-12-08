@@ -88,7 +88,6 @@ test("server-owned send confirmation shows named endpoints and escaped message t
       kind: "send_to_session",
       from: { id: "source", name: "Source session", hostId: "local", hostLabel: "This machine" },
       to: { id: "target", name: "Deploy", hostId: "worker", hostLabel: "Worker 1" },
-      delivery: "followUp",
       message: "<b>Do not render me</b>",
     },
   };
@@ -101,7 +100,6 @@ test("server-owned send confirmation shows named endpoints and escaped message t
   try {
     assert.match(screen.getByRole("link", { name: /Source session/ }).getAttribute("href"), /session=source/);
     assert.match(screen.getByRole("link", { name: /Deploy/ }).getAttribute("href"), /session=target/);
-    screen.getByText("Follow-up");
     assert.equal(screen.getByText("<b>Do not render me</b>").tagName, "PRE");
     fireEvent.click(screen.getByRole("button", { name: "Allow and send" }));
     assert.deepEqual(responses, [true]);

@@ -49,6 +49,7 @@ type ChannelDeps = {
   sessionsChanged?(): void;
   channelsChanged?(ch: string): void;
   started?(cwd: string): void;
+  scheduledPrompt?(entry: HostResumeEntry, next: { dueAt: number; usageReset: boolean } | null): void;
 };
 const collision = () => new HostOpError(409, "session_running_elsewhere", "This session is already running on another link");
 const invalid = (message = "Invalid channel request") => new HostOpError(400, "invalid_request", message);
@@ -395,6 +396,7 @@ export class ChannelTable {
       channel.sessionMovePending = true; this.deps.runningChanged?.();
     }
     if (event?.type === "agent_start" || event?.type === "agent_end" || event?.type === "session_info_update") this.deps.sessionsChanged?.();
+    if (event?.type === "scheduled_prompts_update") this.noteScheduled(channel, event.prompts);
     if (channel.resuming && (event?.type === "agent_start" || event?.type === "agent_end")) { channel.resuming = false; this.deps.runningChanged?.(); }
     if (frame.t === "res" && typeof frame.id === "number") {
       const pending = channel.internal.get(frame.id);
@@ -559,6 +561,23 @@ export class ChannelTable {
     // A recovered session starts on the version already applied: the resume manifest never names one.
     return [...this.channels.values()].filter(channel => !channel.adopted && (channel.lifecycle?.isRunning || channel.resuming) && channel.pending.sessionId && channel.launch.sessionFile && !channel.sessionMovePending)
       .map(channel => { const launch = { ...channel.launch }; delete launch.configVersion; return { sessionId: channel.pending.sessionId!, launch }; });
+  }
+  private noteScheduled(channel: Channel, prompts: unknown): void {
+    const sessionId = channel.pending.sessionId;
+    if (channel.adopted || !sessionId || !channel.launch.sessionFile || !Array.isArray(prompts)
+      || !prompts.every((prompt): prompt is { dueAt: number; usageReset?: unknown } => isRecord(prompt) && typeof prompt.id === "number" && Number.isFinite(prompt.id)
+        && typeof prompt.dueAt === "number" && Number.isFinite(prompt.dueAt) && (prompt.usageReset === undefined || isRecord(prompt.usageReset)))) return;
+    const soonest = prompts.reduce<{ dueAt: number; usageReset?: unknown } | undefined>((best, prompt) => best && best.dueAt <= prompt.dueAt ? best : prompt, undefined);
+    const launch = { ...channel.launch }; delete launch.configVersion; delete launch.creationId;
+    this.deps.scheduledPrompt?.({ sessionId, launch }, soonest ? { dueAt: soonest.dueAt, usageReset: soonest.usageReset !== undefined } : null);
+  }
+  async wake(entry: HostResumeEntry): Promise<void> {
+    if (this.find(entry.sessionId, entry.launch.sessionFile)) return;
+    const lease = "d:wake";
+    const channel = await this.ensure(entry.sessionId, entry.launch, lease);
+    channel.opened = true;
+    this.deps.channelsChanged?.(channel.ch);
+    channel.lifecycle?.setPreparing(lease, false);
   }
   /** Resumes each entry once; returns the entries whose resume failed. */
   async recover(entries: HostResumeEntry[]): Promise<HostResumeEntry[]> {

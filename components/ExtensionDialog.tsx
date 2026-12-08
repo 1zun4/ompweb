@@ -453,10 +453,7 @@ function ServerConfirmBody({ payload }: { payload: AgentConfirmPayload }) {
     <div style={{ display: "grid", gap: 8, color: "var(--text-muted)", fontSize: 13, lineHeight: 1.5 }}>
       {row("From", <><SessionLink session={payload.from} newTab /> · {payload.from.hostLabel}</>)}
       {payload.kind === "send_to_session" ? (
-        <>
-          {row("To", payload.to ? <><SessionLink session={payload.to} newTab /> · {payload.to.hostLabel}</> : "Unknown session")}
-          {row("Delivery", payload.delivery === "followUp" ? "Follow-up" : payload.delivery === "prompt" ? "New turn" : "Steer")}
-        </>
+        row("To", payload.to ? <><SessionLink session={payload.to} newTab /> · {payload.to.hostLabel}</> : "Unknown session")
       ) : (
         <>
           {row("Host", payload.host.label)}

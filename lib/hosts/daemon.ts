@@ -20,6 +20,8 @@ import { createClusterConfig } from "./daemon-cluster-config";
 import { runOmpCli } from "../omp/plugins-cli";
 import { HostResumeTracker, type HostResumeEntry } from "./host-resume";
 import { recordSessionCwd } from "./session-cwds";
+import { SessionWakes } from "./session-wakes";
+import type { SessionInfo } from "../types";
 import { CONFIG_VERSION_RE, CREATION_ID_RE, encodeLine, HostOpError, isHostOp, LINK_LIMITS, LINK_PROTOCOL_VERSION, SESSION_OP_PARAMS, type DownMessage, type OpenChannelRequest, type UnknownMessage } from "./link-protocol";
 import { localHost, resolveSpawnCwdResult } from "./local-host";
 import { listenHostSocket, type HostSocket } from "./omp-socket";
@@ -129,6 +131,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   const executable = realpathSync(process.execPath);
   const entrypoint = canonicalPath(process.argv[1] || process.execPath) || resolve(process.argv[1] || process.execPath);
   const resume = new HostResumeTracker();
+  const wakes = new SessionWakes({ wake: entry => channels.wake(entry), changed: () => sessionsChanged(), log });
   // A cluster member runs on the master's configuration (spec K3-K6): fetched over the link that asks, with its token.
   // Each link is told whether the configuration this host holds is its server's.
   const config = createClusterConfig({
@@ -187,6 +190,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     sessionsChanged,
     channelsChanged,
     started: (cwd) => { try { recordSessionCwd(cwd); } catch (error) { log("could not record a session's working directory: " + reason(error)); } },
+    scheduledPrompt: (entry, next) => wakes.update(entry, next),
   });
   const hostSocket: Promise<HostSocket | undefined> = options.hostSocket === undefined ? Promise.resolve(undefined) : listenHostSocket(options.hostSocket, {
     adopt: async (spawned, launch, sessionId) => {
@@ -520,6 +524,10 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       default: {
         const run = sessionOps[op] as (...params: unknown[]) => Promise<unknown>;
         const result = await run.apply(sessionOps, SESSION_OP_PARAMS[op].map(name => args[name]));
+        if (op === "listSessions") return (result as SessionInfo[]).map(session => {
+          const scheduledPrompt = wakes.scheduled(session.id);
+          return scheduledPrompt ? { ...session, scheduledPrompt } : session;
+        });
         if (op === "addProject" || op === "updateProject" || op === "hideProject") invalidateWorkspaceRoots();
         if (["renameSessionFile", "deleteSession", "archiveSession", "restoreArchive"].includes(op) && !(isRecord(result) && result.ok === false)) sessionsChanged();
         return result;
@@ -529,7 +537,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   function shutdown(code: number): Promise<void> {
     if (stopping) return stopping;
     stopped = true; watcher.close(); clearTimeout(reloadTimer); clearInterval(sweepTimer); clearInterval(capacityTimer); clearTimeout(versionRetry); uploadRetention.stop();
-    clearTimeout(recoveryTimer);
+    clearTimeout(recoveryTimer); wakes.stop();
     // Freeze before exit handlers observe children stopping.
     resume.freeze();
     // The configuration first: its requests to a server are aborted at once, so no start waiting on them holds the stop.
@@ -561,6 +569,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       .finally(() => operationsInFlight--);
   }
   const startupRecovery = recover();
+  wakes.load();
   operationsInFlight++;
   const versionRead = getOmpVersion().then(version => { ompVersion = version; }).catch(error => log("could not read omp version: " + reason(error)))
     .finally(() => {

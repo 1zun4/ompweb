@@ -10,14 +10,13 @@ import type { RpcTransport } from "./omp/rpc-transport";
 import { SubagentStreamLimiter } from "./subagent-stream";
 import { cacheSessionPath } from "./session-reader";
 import { allowFileRoot } from "./file-access";
-import { loadWebServerSettings } from "./web-settings";
+import { loadWebServerSettings, readAgentMessagesUnaskedFromDisk } from "./web-settings";
 import {
   AGENT_TOOL_DEFINITIONS,
   AGENT_TOOL_NAMES,
   AgentToolGuard,
   executeAgentTool,
   type AgentToolContext,
-  type AgentToolDeliverInput,
   type AgentToolDeliverResult,
   type AgentToolSessionOps,
 } from "./agent-tools";
@@ -292,6 +291,8 @@ const PASSTHROUGH_COMMANDS = new Set([
   "btw_cancel",
   "get_btw_history",
   "get_client_message_status",
+  "cancel_scheduled_prompt",
+  "send_scheduled_prompt_now",
 ]);
 
 // Outlasts omp's cold prediction-daemon start (up to 3 × 30s start rounds plus a
@@ -731,6 +732,10 @@ export class AgentSessionWrapper {
     // closes stdin and OMP records "Request was aborted", even without a Stop.
     return this.isAlive() && (this.promptRunning || this.streaming || this.compacting || this.bashRunning
       || this.pendingUiRequests.size > 0 || this.pendingHostTools.size > 0 || this.pendingHostUris.size > 0);
+  }
+
+  isRunningShellOnly(): boolean {
+    return this.bashRunning && !this.streaming;
   }
 
   isAwaitingInput(): boolean {
@@ -2149,30 +2154,28 @@ export class AgentSessionWrapper {
    * A follow_up sent to a running target needs two ends: the running
    * turn ends first, then the queued message's own turn ends.
    */
-  waitForTurnEnd(timeoutMs: number, terminalEndsNeeded = 1): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      let done = false;
-      let endsSeen = 0;
-      const timer = setTimeout(() => finish(new Error("Timed out waiting for the target session's response.")), timeoutMs);
-      timer.unref?.();
-      const detach = this.onEvent((event) => {
-        if (event.type === "agent_end" && event.isTerminal === false) return;
-        if (event.type === "agent_end" || event.type === "prompt_result") {
-          endsSeen += 1;
-          if (endsSeen >= terminalEndsNeeded) finish(null);
-        } else if (event.type === "prompt_error") {
-          finish(new Error(typeof event.errorMessage === "string" ? event.errorMessage : "Target session turn failed."));
-        }
-      }, { internal: true });
-      const finish = (error: Error | null) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        detach();
-        if (error) reject(error);
-        else resolve();
-      };
-    });
+  waitForTurnEnd(timeoutMs: number, terminalEndsNeeded = 1) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    let done = false;
+    const finish = (error?: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      detach();
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error("Timed out waiting for the target session's response.")), timeoutMs);
+    timer.unref?.();
+    const detach = this.onEvent((event) => {
+      if (event.type === "agent_end" && event.isTerminal === false) return;
+      if (event.type === "agent_end" || event.type === "prompt_result") {
+        if (--terminalEndsNeeded === 0) finish();
+      } else if (event.type === "prompt_error") {
+        finish(new Error(typeof event.errorMessage === "string" ? event.errorMessage : "Target session turn failed."));
+      }
+    }, { internal: true });
+    return { promise, cancel: () => finish() };
   }
 
   /**
@@ -2441,6 +2444,7 @@ export class AgentSessionWrapper {
       slowModeEnabled: state.slowModeEnabled ?? false,
       slowModeScope: state.slowModeScope,
       usageLimit: state.usageLimit,
+      scheduledPrompts: state.scheduledPrompts ?? [],
       todoPhases: state.todoPhases ?? [],
       extensionStatuses: Array.from(this.extensionStatuses, ([key, text]) => ({ key, text })),
       extensionWidgets: Array.from(this.extensionWidgets.values()),
@@ -2870,7 +2874,7 @@ export class AgentSessionWrapper {
         // optimistic turn and lost the message). Degrade into omp's own
         // follow-up queue instead: omp keeps owning the chips and delivers the
         // message once the shell command releases the session.
-        if (this.bashRunning && !this.streaming) return await this.queueWhileShellRunning(command, correlationKey);
+        if (this.isRunningShellOnly()) return await this.queueWhileShellRunning(command, correlationKey);
         const streamingBehavior = command.streamingBehavior as "steer" | "followUp" | undefined;
         if (!streamingBehavior) {
           this.responseObserved = false;
@@ -2942,7 +2946,7 @@ export class AgentSessionWrapper {
         // `steer` has the same collision while a `!!` shell command runs — and
         // there is no live turn to steer anyway, so it joins the follow-up
         // queue like a prompt would.
-        if (type === "steer" && this.bashRunning && !this.streaming) return await this.queueWhileShellRunning(command, correlationKey);
+        if (type === "steer" && this.isRunningShellOnly()) return await this.queueWhileShellRunning(command, correlationKey);
         await this.sendNativeMessageCommand({
           type,
           message: command.message as string,
@@ -3677,17 +3681,15 @@ export function resetAgentToolChainDepth(...sessionIds: string[]): void {
 }
 
 /** omp's command for each agent-tool delivery; the `Record` makes a new delivery fail to compile until it is mapped. */
-const DELIVERY_COMMAND: Record<AgentToolDeliverInput["delivery"], string> = { prompt: "prompt", steer: "steer", followUp: "follow_up" };
+const DELIVERY_COMMAND: Record<AgentToolDeliverResult["delivery"], string> = { prompt: "prompt", steer: "steer", followUp: "follow_up" };
 
 /**
  * Real session operations behind lib/agent-tools executeAgentTool.
  * Reuses the existing spawn/resume and message-send paths (startRpcSession,
- * wrapper.send) instead of a second session engine. Delivery rules, kept
- * explicit because omp's commands do not all make sense in every state:
- * - prompt: only when the target is idle (starts a new turn);
- * - steer: only when the target is running (steers that turn);
- * - followUp: any state (queues behind a running turn, or starts one
- *   when idle — omp owns the queue, as with the UI's follow-ups).
+ * wrapper.send) instead of a second session engine. Delivery follows the
+ * target's state: prompt when it is idle (starts a new turn), steer when it
+ * runs (steers that turn), follow-up while it waits on an ask (a steer would
+ * abort the ask).
  * A waited delivery registers its turn-end waiter BEFORE sending, then
  * reads the turn's final text with get_last_assistant_text.
  */
@@ -3708,6 +3710,8 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
     },
 
     listHosts: hosts,
+
+    messagesUnasked: readAgentMessagesUnaskedFromDisk,
 
     async createSession(input, authorize) {
       const authorizeHost = (host: Host) => {
@@ -3802,31 +3806,24 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
       }
       const target = wrapper;
       // A steer would interrupt the target's open ask: it goes as a follow-up, which the result reports.
-      let delivery = input.delivery;
+      const awaitingAsk = target.isAwaitingAsk();
+      const delivery = awaitingAsk || target.isRunningShellOnly() ? "followUp" : target.isRunning() ? "steer" : "prompt";
       const send = async () => {
-        const wasRunning = target.isRunning();
-        if (input.delivery === "prompt" && wasRunning) {
-          throw new Error("Target session is running; use delivery \"steer\" or \"followUp\" for a running target.");
-        }
-        if (input.delivery === "steer" && !wasRunning) {
-          throw new Error("Target session is not running; use delivery \"prompt\" to start a turn.");
-        }
-        if (delivery === "steer" && target.isAwaitingAsk()) delivery = "followUp";
-        const terminalEndsNeeded = delivery === "followUp" && wasRunning ? 2 : 1;
-        const waiter = input.wait ? target.waitForTurnEnd(input.waitTimeoutMs, terminalEndsNeeded) : null;
-        await target.send({
-          type: DELIVERY_COMMAND[delivery],
-          message: input.message,
-          clientMessageId: input.clientMessageId,
-        }, { origin: input.origin });
+        const { message, origin } = input.attribute(delivery);
+        await target.send({ type: DELIVERY_COMMAND[delivery], message, clientMessageId: input.clientMessageId }, { origin });
         input.onAccepted?.();
-        return { waiter }; // Boxed: the lease ends at delivery, not at the turn's end.
       };
-      const { waiter } = cold ? await wrapper.withPendingCommand(send, true) : await send();
-      if (!input.wait || !waiter) {
+      const dispatch = () => cold ? target.withPendingCommand(send, true) : send();
+      if (!input.wait) {
+        await dispatch();
         return { accepted: true, targetSessionId: input.sessionId, delivery, waited: false, responseText: null };
       }
-      await waiter;
+      const waiter = target.waitForTurnEnd(input.waitTimeoutMs, awaitingAsk ? 2 : 1);
+      try {
+        await Promise.all([dispatch(), waiter.promise]);
+      } finally {
+        waiter.cancel();
+      }
       const last = (await wrapper.send({ type: "get_last_assistant_text" })) as { text?: unknown } | null;
       return {
         accepted: true,

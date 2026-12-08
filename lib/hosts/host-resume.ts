@@ -119,25 +119,32 @@ export class HostResumeTracker {
     const raw: unknown = JSON.parse(readFileSync(claim, "utf8"));
     if (!Array.isArray(raw)) throw new Error("Invalid host-running manifest");
     const seen = new Set<string>(), entries: HostResumeEntry[] = [];
-    for (const entry of raw) {
-      if (!isRecord(entry) || typeof entry.sessionId !== "string" || !isValidSessionId(entry.sessionId) || !isRecord(entry.launch)) throw new Error("Invalid recovery session");
-      const launch = entry.launch;
-      if (typeof launch.cwd !== "string" || !isAbsolute(launch.cwd)
-        || !(launch.recordedCwd === null || typeof launch.recordedCwd === "string")
-        || typeof launch.sessionFile !== "string" || !isAbsolute(launch.sessionFile) || typeof launch.advisor !== "boolean"
-        || !(launch.toolNames === undefined || Array.isArray(launch.toolNames) && launch.toolNames.every(name => typeof name === "string"))
-        || !(launch.spawnModel === undefined || typeof launch.spawnModel === "string")
-        || !(launch.credentialsServer === undefined || typeof launch.credentialsServer === "string")) throw new Error("Invalid recovery launch");
-      const root = realpathSync(this.root);
-      let file: string;
-      try { file = realpathSync(resolve(launch.sessionFile)); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; } // A deleted session must not block the rest.
-      if (!file.startsWith(root + sep) || readSessionHeaderSync(file)?.id !== entry.sessionId || seen.has(entry.sessionId)) throw new Error("Recovery session is outside its owning session root or duplicated");
+    for (const item of raw) {
+      const entry = validLaunchEntry(item, this.root);
+      if (!entry) continue; // A deleted session must not block the rest.
+      if (seen.has(entry.sessionId)) throw new Error("Recovery session is outside its owning session root or duplicated");
       seen.add(entry.sessionId);
-      entries.push({ sessionId: entry.sessionId, launch: { cwd: launch.cwd, recordedCwd: launch.recordedCwd, sessionFile: file, advisor: launch.advisor, ...(launch.toolNames === undefined ? {} : { toolNames: launch.toolNames as string[] }), ...(launch.spawnModel === undefined ? {} : { spawnModel: launch.spawnModel }), ...(launch.credentialsServer === undefined ? {} : { credentialsServer: launch.credentialsServer }) } });
+      entries.push(entry);
     }
     return entries;
   }
 
   dispose(): void { clearTimeout(this.timer); this.timer = undefined; }
+}
+
+export function validLaunchEntry(entry: unknown, sessionsRoot: string): HostResumeEntry | null {
+  if (!isRecord(entry) || typeof entry.sessionId !== "string" || !isValidSessionId(entry.sessionId) || !isRecord(entry.launch)) throw new Error("Invalid recovery session");
+  const launch = entry.launch;
+  if (typeof launch.cwd !== "string" || !isAbsolute(launch.cwd)
+    || !(launch.recordedCwd === null || typeof launch.recordedCwd === "string")
+    || typeof launch.sessionFile !== "string" || !isAbsolute(launch.sessionFile) || typeof launch.advisor !== "boolean"
+    || !(launch.toolNames === undefined || Array.isArray(launch.toolNames) && launch.toolNames.every(name => typeof name === "string"))
+    || !(launch.spawnModel === undefined || typeof launch.spawnModel === "string")
+    || !(launch.credentialsServer === undefined || typeof launch.credentialsServer === "string")) throw new Error("Invalid recovery launch");
+  const root = realpathSync(sessionsRoot);
+  let file: string;
+  try { file = realpathSync(resolve(launch.sessionFile)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  if (!file.startsWith(root + sep) || readSessionHeaderSync(file)?.id !== entry.sessionId) throw new Error("Recovery session is outside its owning session root or duplicated");
+  return { sessionId: entry.sessionId, launch: { cwd: launch.cwd, recordedCwd: launch.recordedCwd, sessionFile: file, advisor: launch.advisor, ...(launch.toolNames === undefined ? {} : { toolNames: launch.toolNames as string[] }), ...(launch.spawnModel === undefined ? {} : { spawnModel: launch.spawnModel }), ...(launch.credentialsServer === undefined ? {} : { credentialsServer: launch.credentialsServer }) } };
 }
