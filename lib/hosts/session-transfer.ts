@@ -23,7 +23,7 @@ const TRANSFER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const STALE_TRANSFER_MS = 24 * 60 * 60 * 1000;
 const MAX_LABEL_CHARS = 512;
 /** Characters `cmd.exe` interprets as command syntax when passing an unquoted argument to a `.cmd`/`.bat` launcher. */
-const CMD_META_RE = /[&|<>^%!"\r\n\0]/;
+export const CMD_META_RE = /[&|<>^%!"\r\n\0]/;
 
 /** Source file state captured at pack time so retirement refuses a source that changed while unpacking on another host. */
 const packedSources = new Map<string, { sessionFile: string; digest: string }>();
@@ -77,11 +77,17 @@ function newTransfer(): { transfer: string; file: string } {
   return { transfer, file: transferPath(transfer)! };
 }
 
+export function ompSessionCommand(bin: string, args: string[]): { file: string; args: string[] } | null {
+  const target = wrapWindowsScript(bin, ["session", ...args]);
+  return target.file !== bin && args.some((arg) => CMD_META_RE.test(arg)) ? null : target;
+}
+
 /** `omp session <args>`: its stdout, or the refusal omp printed (`error: …`, exit 1) as a 409. */
 async function runOmpSession(args: string[]): Promise<OpResult<string>> {
   const bin = resolveOmpBin();
   if (!bin) return fail(500, "omp_not_found", OMP_NOT_FOUND);
-  const target = wrapWindowsScript(bin, ["session", ...args]);
+  const target = ompSessionCommand(bin, args);
+  if (!target) return fail(400, "invalid_path", "A path in this move contains characters that cmd.exe reads as syntax");
   try {
     const { stdout } = await execFileAsync(target.file, target.args, { cwd: tmpdir(), timeout: 5 * 60_000, maxBuffer: 1024 * 1024, windowsHide: true });
     return ok(stdout);

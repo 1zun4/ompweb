@@ -7,13 +7,11 @@ import { HostOpError } from "@/lib/hosts/link-protocol";
 import { customLocalLabel, LOCAL_HOST_ID } from "@/lib/hosts/registry";
 import { invalidateHostSessionList } from "@/lib/hosts/session-index";
 import type { OpResult } from "@/lib/hosts/session-ops";
+import { CMD_META_RE } from "@/lib/hosts/session-transfer";
 import { clearExitedRpcSession, getLiveRpcSessionIds, getRpcSession, getRunningRpcSessionIds } from "@/lib/rpc-manager";
 
 /** Session ids with a move in progress in this server process. */
 const sessionsMoving = new Set<string>();
-
-/** Characters `cmd.exe` interprets as command syntax when passing an unquoted argument to a `.cmd`/`.bat` launcher. */
-const CMD_META_RE = /[&|<>^%!"\r\n\0]/;
 
 /** The name the moved session reads: "This machine" says nothing to the model. */
 function sessionHostName(host: Host): string {
