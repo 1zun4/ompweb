@@ -2963,10 +2963,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       }
       case "notice": {
         const level = event.level as string | undefined;
-        const message = readAgentError(event.message)
-          ?? readAgentError(event.errorMessage)
-          ?? readAgentError(event.error)
-          ?? "";
+        const update = isRecord(event.branchUpdate) ? event.branchUpdate : null;
+        const message = update
+          ? translate(`agentSession.branchUpdate.${String(update.status)}`, {
+            branch: String(update.branch), upstream: String(update.upstream), detail: String(update.detail),
+            files: Array.isArray(update.files) ? update.files.slice(0, 5).join(", ") : "",
+          })
+          : readAgentError(event.message)
+            ?? readAgentError(event.errorMessage)
+            ?? readAgentError(event.error)
+            ?? "";
         if (/^xd:\/\/:\s*mounted\s+mcp__/i.test(message)) {
           toast.info("MCP tools updated", message, { clamp: true });
         } else {
@@ -2975,7 +2981,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
             type: noticeType,
             message,
           });
-          if (isQuotaLikeError(message)) {
+          if (!update && isQuotaLikeError(message)) {
             lastQuotaErrorRef.current = message;
             // Quota errors are actionable (wait 4h / upgrade) — show them as
             // an inline chat error on the live assistant bubble, plus a shelf

@@ -19,6 +19,7 @@ import { credentialsEnv, serverFetch, startBrokerForwarder } from "./daemon-brok
 import { createClusterConfig } from "./daemon-cluster-config";
 import { runOmpCli } from "../omp/plugins-cli";
 import { HostResumeTracker, type HostResumeEntry } from "./host-resume";
+import { recordSessionCwd } from "./session-cwds";
 import { SessionWakes } from "./session-wakes";
 import type { SessionInfo } from "../types";
 import { CONFIG_VERSION_RE, CREATION_ID_RE, encodeLine, HostOpError, isHostOp, LINK_LIMITS, LINK_PROTOCOL_VERSION, SESSION_OP_PARAMS, type DownMessage, type OpenChannelRequest, type UnknownMessage } from "./link-protocol";
@@ -188,6 +189,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     runningChanged: () => { try { resume.recordRunning(channels.running()); } catch (error) { log("could not save interrupted sessions: " + reason(error)); } },
     sessionsChanged,
     channelsChanged,
+    started: (cwd) => { try { recordSessionCwd(cwd); } catch (error) { log("could not record a session's working directory: " + reason(error)); } },
     scheduledPrompt: (entry, next) => wakes.update(entry, next),
   });
   const hostSocket: Promise<HostSocket | undefined> = options.hostSocket === undefined ? Promise.resolve(undefined) : listenHostSocket(options.hostSocket, {
@@ -334,7 +336,8 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         }
       },
     });
-    services.set(link.id, createWorkspaceService(uploads, (id, epoch, event) => link.queue({ type: "workspace_file", id, epoch, event }, "watch:" + id)));
+    services.set(link.id, createWorkspaceService(uploads, (id, epoch, event) => link.queue({ type: "workspace_file", id, epoch, event }, "watch:" + id),
+      (action) => channels.holdStarts(action)));
     links.set(login.url, link);
     const maintenance = new DaemonMaintenance(login, {
       hello: () => ({ type: "hello", apiVersion: MAINTENANCE_API_VERSION, protocolVersion: LINK_PROTOCOL_VERSION,

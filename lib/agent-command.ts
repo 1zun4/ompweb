@@ -81,7 +81,8 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
     // A moved session answers to several ids: a command through any of them waits.
     const held = getRpcSessionKeys(id).flatMap((key) => sendFences().get(key) ?? []);
     const prior = held.length ? Promise.all(held).then(() => {}) : undefined;
-    if (uploads) {
+    const startsRun = type === "prompt" && command.streamingBehavior === undefined;
+    if (uploads || startsRun) {
       const gate = new Promise<void>((resolve) => (release = resolve));
       const fence = prior ? prior.then(() => gate) : gate;
       sendFences().set(id, fence);
@@ -97,7 +98,7 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
       const options = type === "set_thinking_level" || type === "cycle_thinking_level"
         ? { preserveUnknownDelivery: true, origin: trustedOrigin }
         : trustedOrigin ? { origin: trustedOrigin } : undefined;
-      if (!uploads) {
+      if (!uploads && !startsRun) {
         const result = await session.send(command, options);
         if (fromPerson) resetAgentToolChainDepth(id, session.sessionId);
         return result;
@@ -105,7 +106,8 @@ export async function runAgentCommand(id: string, body: unknown, advisor: boolea
       return session.withPendingCommand(async () => {
         let sending: Promise<unknown>;
         try {
-          await attachUploads(uploads.ids, owner, session, command, uploads.receipts);
+          if (uploads) await attachUploads(uploads.ids, owner, session, command, uploads.receipts);
+          if (startsRun) await session.updateBranch(command);
           sending = session.send(command, options);
         } finally {
           release();

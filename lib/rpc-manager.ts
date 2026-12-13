@@ -27,6 +27,8 @@ import { RESUME_PROMPT } from "./hosts/host-resume";
 import { samePath } from "./paths";
 import { isRecord } from "./type-guards";
 import type { MessageOrigin } from "./message-origin";
+import { branchUpdateNote } from "./git-branches";
+import type { BranchUpdate } from "./git-types";
 import { isClientMessageId, readQueueSnapshot } from "./client-message-ids";
 import { createNotificationDetector, DIALOG_UI_METHODS, isNotificationAnswerable } from "./notification-events";
 import { publishNotification, publishNotificationDismiss, publishNotificationForgotten } from "./notification-hub";
@@ -103,6 +105,15 @@ const DISCONNECT_DESTROY_MS = process.env.OMP_WEB_DISCONNECT_DESTROY_MS !== unde
 const READY_TIMEOUT_MS = 120_000;
 const MCP_LIST_TIMEOUT_MS = 15_000;
 const GET_STATE_TIMEOUT_MS = 5_000;
+/** A status read that times out while the child has answered *no* frame since the streak
+ * began is not a busy event loop: a live child answers `get_state` in milliseconds (a
+ * 25 MB session measured 15–56 ms) and every frame proves the loop still runs. Total
+ * silence for this long means the child is wedged, so it is recycled instead of leaving
+ * the outbox's held messages and every poll waiting on a process that never answers again.
+ * A turn the wrapper still believes is running gets the longer budget, because a model
+ * call can legitimately emit nothing for a while. */
+const STATUS_WEDGE_IDLE_MS = 120_000;
+const STATUS_WEDGE_BUSY_MS = 600_000;
 /** The handshake of a just-started or rejoined child: omp's post-`ready` startup work (model refresh, plugin and
  * marketplace updates, hooks) can hold its first answers well past GET_STATE_TIMEOUT_MS. */
 const STARTUP_COMMAND_TIMEOUT_MS = 30_000;
@@ -545,6 +556,10 @@ export class AgentSessionWrapper {
   private messageCommandGeneration = 0;
   /** Times this child's frames may have been lost (`reconcileAfterGap`). */
   private frameGaps = 0;
+  /** Start of the current run of timed-out status reads with no child frame since (see
+   * `statusQueryWedged`); null when the last status read answered. */
+  private statusTimeoutSince: number | null = null;
+  private framesSinceStatusTimeout = 0;
   private confirmedMessageCommandGeneration = 0;
   private pendingMessageCommands = 0;
   /** The settle read in flight (clearMessageProofTaintIfSettled): a send during it joins it instead of seeing it as busy. */
@@ -916,6 +931,30 @@ export class AgentSessionWrapper {
     // A linked host that sent anything after the command went down has a live
     // link: omp itself is wedged, and the caller recycles the child as before.
     return lastUplink !== null && (this.hostDown() || lastUplink <= timeout.dispatchedAt);
+  }
+
+  /** True when this timed-out status read proves the child is wedged rather than busy: no
+   * frame has arrived since the streak began, and the silence outlasted any event loop a
+   * live child could hold. The caller recycles the child; a frame in between restarts the
+   * clock, so a streaming turn (which emits constantly) never escalates. */
+  private statusQueryWedged(): boolean {
+    const now = Date.now();
+    if (this.framesSinceStatusTimeout > 0) {
+      this.statusTimeoutSince = null;
+      this.framesSinceStatusTimeout = 0;
+    }
+    if (this.statusTimeoutSince === null) {
+      this.statusTimeoutSince = now;
+      return false;
+    }
+    const budget = this.isRunning() ? STATUS_WEDGE_BUSY_MS : STATUS_WEDGE_IDLE_MS;
+    return now - this.statusTimeoutSince >= budget;
+  }
+
+  /** The child answered again, or its link is gone: the next timeout starts a new streak. */
+  private resetStatusStreak(): void {
+    this.statusTimeoutSince = null;
+    this.framesSinceStatusTimeout = 0;
   }
 
   /** A remote link that dropped this child's buffered output asks for a reconcile.
@@ -1343,6 +1382,10 @@ export class AgentSessionWrapper {
 
   private handleFrame(frame: RpcFrame, sourceProc: RpcProcess = this.proc): void {
     this.resetIdleTimer();
+    // Any frame from the *current* child proves its event loop still runs: a timed-out
+    // status read after this one starts a new wedge streak instead of extending the old
+    // one. A restarting child's buffered frames say nothing about its replacement.
+    if (sourceProc === this.proc) this.framesSinceStatusTimeout += 1;
     const event = frame;
     if (event.type === PEER_MESSAGE_FRAME) {
       this.peerMessageCommands += 1;
@@ -2711,6 +2754,23 @@ export class AgentSessionWrapper {
       this.reportInterest();
     }
   }
+  async updateBranch(command: Record<string, unknown>): Promise<void> {
+    const message = command.message;
+    if (typeof message !== "string" || message.trimStart().startsWith("/") || this.isRunning()) return;
+    if (!this.host.supportsWorkspaceOp("updateBranch")) return;
+    let update: BranchUpdate | null = null;
+    try {
+      const result = await this.host.workspaceOps.updateBranch(this.cwd, { sessionId: this._sessionId, cwd: this.cwd });
+      if (result.ok) update = result.value.update;
+    } catch (error) {
+      if (error instanceof HostOpError && error.status < 503) return;
+      throw error;
+    }
+    if (!update) return;
+    const note = branchUpdateNote(update);
+    this.emit({ type: "notice", level: update.status === "updated" ? "info" : "warning", message: note, branchUpdate: update });
+    if (update.status !== "updated") command.message = `${message}\n\n${note}`;
+  }
   /** Process-local admission only, not a native message id: overlapping writes make echo inference uncertain. */
   getMessageCommandGeneration(): number { return this.messageCommandGeneration; }
   /** Changes whenever frames may have been lost, so a missing echo then proves nothing. */
@@ -2974,12 +3034,25 @@ export class AgentSessionWrapper {
       case "get_state": {
         try {
           const state = await this.proc.sendCommand<RpcSessionState>({ type: "get_state" }, GET_STATE_TIMEOUT_MS);
+          this.resetStatusStreak();
           return this.buildWebState(state, command.systemPrompt !== false);
         } catch (error) {
           if (error instanceof RpcCommandTimeoutError) {
             // This is only an observer poll. A busy event loop or delayed RPC
             // response is not authority to stop generation or a pending tool.
             console.warn("[omp-web] status-query-timeout", JSON.stringify({ sessionId: this._sessionId, timeoutMs: GET_STATE_TIMEOUT_MS, running: this.isRunning(), action: "preserved", at: new Date().toISOString() }));
+            // A link that went quiet is not a wedged child: it keeps running on its
+            // host, and the reconcile on reconnect settles the run.
+            if (this.linkLostDuring(error)) {
+              this.resetStatusStreak();
+            } else if (this.statusQueryWedged()) {
+              // Nothing on this child will answer the outbox's start or any later poll:
+              // recycle it like the prompt-ack timeout path, so the next read gets a
+              // fresh child and the messages held behind this one go out.
+              console.warn("[omp-web] status-query-wedged", JSON.stringify({ sessionId: this._sessionId, timeoutMs: GET_STATE_TIMEOUT_MS, running: this.isRunning(), action: "recycled", at: new Date().toISOString() }));
+              await this.destroyAndWait("session-unresponsive", true);
+              throw new WebRpcError("The OMP session stopped responding and was reset.", "session_unresponsive");
+            }
             throw new WebRpcError("The OMP status query timed out. The session was left running; retry shortly.", "session_state_timeout");
           }
           throw error;
