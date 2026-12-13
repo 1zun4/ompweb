@@ -60,7 +60,7 @@ import {
   type ModelOption,
 } from "./ChatInput-model-options";
 import { ModelPickerPanel } from "./ChatInput-model-picker";
-import { ComposerModeStatus, ModelErrorBanner, QueuedActionButton } from "./ChatInput-banners";
+import { ComposerModeStatus, formatResetClock, ModelErrorBanner, QueuedActionButton, ScheduledPromptBanner, type ScheduledPromptView } from "./ChatInput-banners";
 import { CHAT_COLUMN_MAX_WIDTH } from "@/lib/chat-layout";
 import {
   composeMessageWithTextAttachments,
@@ -101,15 +101,6 @@ function ThinkingGlyph({ level }: { level: string }) {
   );
 }
 
-const SLOW_MODE_SAME_DAY_MS = 20 * 3_600_000;
-
-function formatSlowModeResetClock(resetsAtSec: number, now: number): string {
-  const date = new Date(resetsAtSec * 1000);
-  return resetsAtSec * 1000 - now > SLOW_MODE_SAME_DAY_MS
-    ? date.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })
-    : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
 /** A reset time we can actually put on screen, or null when omp gave us none.
  *  omp may omit the field or send a non-number, and a reset already in the
  *  past would render a plausible but wrong clock — both are worse than saying
@@ -120,7 +111,7 @@ function usableSlowModeResetTime(
 ): string | null {
   if (typeof resetsAtSec !== "number" || !Number.isFinite(resetsAtSec)) return null;
   if (resetsAtSec * 1000 <= now) return null;
-  return formatSlowModeResetClock(resetsAtSec, now);
+  return formatResetClock(resetsAtSec * 1000, now);
 }
 
 function slowModeAllowancePercent(
@@ -236,6 +227,9 @@ interface Props {
   modelNameOverride?: string | null;
   retryInfo?: { attempt: number; maxAttempts: number; delayMs?: number; startedAt?: number; errorMessage?: string } | null;
   onAbortRetry?: () => void;
+  scheduledPrompt?: ScheduledPromptView | null;
+  onCancelScheduledPrompt?: (id: number) => void;
+  onSendScheduledPromptNow?: (id: number) => void;
   queuedMessages?: QueuedMessages | null;
   inputHistory?: string[];
   /** True while the advisor model is actively reviewing the running turn. */
@@ -378,7 +372,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
   onAbortCompaction, isCompacting, compactResult,
   configuredThinkingLevel, observedThinkingLevel, thinkingLevelDisabled, useDraftThinkingDefault, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap, modelNameOverride,
   toolPreset, onToolPresetChange, sessionToolPreset, isNewSession,
-  retryInfo, queuedMessages, inputHistory = [], onAbortRetry,
+  retryInfo, queuedMessages, inputHistory = [], onAbortRetry, scheduledPrompt, onCancelScheduledPrompt, onSendScheduledPromptNow,
   slashCommands, slashCommandsLoading, onLoadSlashCommands,
   onBuiltinCommand,
   onAudioUnlock,
@@ -2479,6 +2473,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
       <div style={{ maxWidth: CHAT_COLUMN_MAX_WIDTH, margin: "0 auto" }}>
         <ModelErrorBanner error={modelError} />
         <ComposerModeStatus goal={activeGoal} plan={activePlan} />
+        <ScheduledPromptBanner prompt={scheduledPrompt} onCancel={onCancelScheduledPrompt} onSendNow={submissionBlocked ? undefined : onSendScheduledPromptNow} />
         {/* Retry banner */}
         {retryInfo && (() => {
           const remainingSec = (retryInfo.delayMs !== undefined && retryInfo.startedAt !== undefined)

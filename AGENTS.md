@@ -166,6 +166,8 @@ app/api/
   uploads/route.ts                POST { id, host, name, size, type } start/resume a composer upload (SSE-mode path of the browser link's `up_start`) → { received, done }
   uploads/[id]/route.ts           PUT ?offset=N raw body ≤ 1 MiB, answered once the host acked it (409 `upload_offset` with { received }) | DELETE abort
   worktrees/route.ts              GET/POST/DELETE git worktrees
+  worktrees/cleanup/route.ts      POST { cwd, hostId, keep, paths? } → { removed, kept }: lists the linked worktrees whose sessions are all gone, and with `paths` removes those of them
+  git/branches/route.ts           GET ?cwd=&hostId= branches of a repo (local and origin/*; upstream, ahead/behind, dirty, gone, keep-updated flag) | POST the same after `git fetch --prune origin` | PATCH { cwd, branch, autoUpdate }
 
 lib/
   dynamic.tsx          `dynamic()` over `React.lazy` + `Suspense`
@@ -183,6 +185,7 @@ lib/
     link-protocol.ts   link messages, codec, binary blob frames, close codes, size limits, `HOST_OP_NAMES`, `SeqWindow`/`Outbox`, `LinkSender`/`PartJoiner` (pieces, fair sending)
     hub.ts             main side: the link's upgrade and `websocket` handler (`handleLinkUpgrade`, `hostLinkSocket`), `RemoteHost`, `getHost`, `listHosts`, adoption of live children (`reattach`/`adopt`), orphans, `freezeHostLinks`, `hosts` change events
     daemon.ts          daemon side: `runHostDaemon` (reconnect, buffering, op dispatch, hello with each child's `{sessionId, cwd, pending}`; follows a `host.json` url or token change when a dial fails; loopback redials at most 3 s apart)
+    session-wakes.ts   daemon side: `SessionWakes`, each session's next scheduled prompt (`omp-web/session-wakes.json`); starts a stopped session's omp when it is due, `listSessions` adds `scheduledPrompt`
     pending-requests.ts daemon side: `PendingRequests`, a channel's still-open blocking requests and current session id for the hello
     daemon-broker.ts   daemon side: the loopback forwarder that gives a sharing host's omp processes `OMP_AUTH_BROKER_URL`/`OMP_AUTH_BROKER_TOKEN` (`credentialsEnv`); forwards to the link's server with the link's host token
     registry.ts        `<agent dir>/omp-web/hosts.json`: create/update/revoke, token hashing and lookup; the `local` record (`rotateLocalHostToken`, `customLocalLabel`)
@@ -257,6 +260,7 @@ lib/
   navigation-history.ts  pure back/forward view-history stack + shortcut matcher (⌘[/⌘], Alt+←/→)
   word-prediction.ts   pure ghost-text arithmetic (advance/accept) for composer word prediction
   worktree.ts          project/worktree resolution and git worktree operations
+  git-branches.ts      daemon side: `listBranches`, the keep-updated flag (`branch.<name>.ompwebAutoUpdate` in the repo's config), `updateBranch` (fetch, then ff or merge before a run), `branchUpdateNote`
 
 components/
   AppShell.tsx        layout + URL state + tab management
@@ -289,7 +293,7 @@ components/
   FileViewer.tsx      file content in a tab
   GhostMirror.tsx     textarea overlay painting ghost-text word completion
   TabBar.tsx          tab bar (Chat + open file tabs)
-  WorktreesPanel.tsx  file-panel Worktrees tab: list/switch/create/remove the active repo's worktrees
+  WorktreesPanel.tsx  file-panel Worktrees tab, and `WorktreePicker` (the same panel in a popover on the new-session screen): search, switch, create (also from a branch with no checkout), remove, keep-updated toggle, cleanup (tab only)
   ui/                 shared primitives: Dialog/Tooltip/Collapsible, fields, toast
 
 hooks/
@@ -380,12 +384,28 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   so a reload reattaching seconds later does not 409. Both are fed by
   `resetIdleTimer()`, the single activity choke point for `send()` and every
   child frame: adding a new call path must route activity through it.
+- A `get_state` that times out recycles the child only when the child has emitted no frame
+  since the streak began and the silence outlasts any live event loop (`STATUS_WEDGE_IDLE_MS`,
+  120 s; `STATUS_WEDGE_BUSY_MS`, 600 s, while the wrapper still believes a turn runs). A live
+  child answers a status read in milliseconds even on a 25 MB session, so a sustained streak
+  with no frames is a wedge, and it is recycled exactly as the prompt-ack timeout path does.
+  A timeout caused by a quiet host link is excluded (`linkLostDuring`): that child runs on
+  there. Without this the outbox never starts the session again — its dispatch preflight is
+  a `get_state`, and a child that never answers leaves every held message waiting forever.
+  The outbox therefore treats a `session_unresponsive` refusal that arrived before the write
+  as transient, like `session_state_timeout`, so the queue drains onto the fresh child.
 
 ### Auto-resume after a restart (`lib/session-resume.ts`)
 - **v7 hosts:** `lib/hosts/host-resume.ts` records unsettled sessions and launch
   parameters in `omp-web/host-running.json`; the daemon resumes them once after
   its restart. Web-server restarts just rejoin. The first v6 → v7 daemon upgrade
   requires a quiescent host: the old daemon has no recovery manifest.
+- **Scheduled prompts:** the runner fires its scheduled prompts (usage-limit
+  continuations) only while it runs. The daemon keeps each session's soonest
+  one from `scheduled_prompts_update` (`lib/hosts/session-wakes.ts`) and, when
+  it is due and the session has no channel, starts its omp without a prompt
+  (`ChannelTable.wake`); the runner fires overdue prompts itself. A failed
+  start retries after a minute and gives up after 10 attempts.
 - The per-web-server recovery mechanism below runs only for a transport without `hostOwnedLifecycle`.
 - Off by default (`autoResumeSessions` in `omp-web-settings.json`). When on,
   `notifyRunningChange()` keeps `omp-web-interrupted-sessions-<pid>.json` in
@@ -759,7 +779,10 @@ The table is static imports, not a runtime glob, so `bun build --compile` (`scri
   a server-owned `confirm` through the normal extension-UI path
   (`confirmFromServer`). Local callers never ask for this machine. A remote
   caller asks before any other host unless that host allows agent starts, and
-  always before this machine, for `new_session` and `send_to_session` alike.
+  always before this machine, for `new_session` and `send_to_session` alike;
+  `agentMessagesUnasked` (Settings → System) turns that off for
+  `send_to_session`. `send_to_session` picks the delivery from the target's
+  state: a prompt when it is idle, a steer while it runs.
 - **Message origin.** Messages created by `send_to_session`, a `new_session`
   first prompt, or the GitHub watcher remain native user messages for model
   authority, but carry server-authored `origin` metadata. The runner stores it
@@ -1693,9 +1716,12 @@ during the wait.
 ### Worktrees and project grouping
 - `lib/worktree.ts` resolves linked worktree top-levels back to the main repo `projectRoot`; `listAllSessions()` attaches that to each `SessionInfo` so all worktrees for one repo are grouped together in the sidebar.
 - `/api/worktrees` delegates authorized operations and root grants to the owning daemon; only that host's session-list cache is invalidated on main.
-- New worktrees are created under `<repoRoot>-worktrees/<sanitized-branch>`. Existing branches are reused; otherwise `git worktree add -b` creates the branch.
+- New worktrees are created under `<repoRoot>-worktrees/<sanitized-branch>`. An existing local branch is reused; a name that exists only on origin (fetched first, best effort) gets a local tracking branch from `origin/<name>`; otherwise `git worktree add -b` creates the branch at HEAD.
 - Removing a dirty worktree returns `409` with `{ dirty: true }` so the UI can ask before retrying with `force`.
-- The file panel's **Worktrees** tab (`components/WorktreesPanel.tsx`) switches, creates, and removes worktrees; the new-session screen's worktree `<select>` (AppShell, shown when the selected workspace has 2+ worktrees) only switches. `SessionSidebar` owns the per-repo worktree cache and the actions and emits them as a `WorktreeContext` (`onWorktreeContextChange`, null unless the active workspace is a Git top-level repo); AppShell hands it to both. Switching moves the sidebar's effective cwd (where a new session starts), not the open session.
+- The file panel's **Worktrees** tab (`components/WorktreesPanel.tsx`) switches, creates, and removes worktrees; the new-session screen's `WorktreePicker` (AppShell) is the same panel in a popover. `SessionSidebar` owns the per-repo worktree cache and the actions and emits them as a `WorktreeContext` (`onWorktreeContextChange`, null unless the active workspace is a Git top-level repo); AppShell hands it to both. Switching moves the sidebar's effective cwd (where a new session starts), not the open session.
+- **Branches** (`lib/git-branches.ts`, `/api/git/branches`, ops `gitBranches`/`setBranchAutoUpdate`/`updateBranch`). The panel loads them itself, on mount and when the worktree list changes: one `git status` per checked-out branch, 8 at a time within 8 s (`dirty` stays null past that). Rows: the project root first as "No worktree", linked worktrees, then branches with no checkout (picking one calls `ctx.create`). A host without the op (501) shows worktrees only.
+- **Keep updated** is opt-in per branch, stored in the repo's own config (`branch.<name>.ompwebAutoUpdate`, like the pool's `ompwebPoolProject`), so it lives on the owning host. `runAgentCommand` calls `session.updateBranch(command)` for a `prompt` without `streamingBehavior`, under the send fence like an upload attach. The daemon fetches `origin/<branch>` and runs `git merge --ff` (never a rebase), only in a linked worktree on a branch (never the project root: a session started there is bound to nothing) and never in a dirty tree (`git status --porcelain`, untracked files included). A conflict is undone with `git merge --abort`; when that fails too the outcome is `abort_failed` and the note says the tree may hold a half-finished merge. Conflicts and skips append `branchUpdateNote` to the prompt text; every outcome emits a `notice` frame carrying `branchUpdate`, which `useAgentSession` localizes. Slash-command prompts, a running session, `send_to_session`/`new_session` prompts and auto-resume skip it, and an op the daemon answered with a refusal never blocks the prompt. An op with no answer (503/504) refuses the prompt before its native write, since git may still be writing the tree: the outbox waits for the host or retries (`host_timeout`), and the daemon joins overlapping updates of one worktree (`updating` in `lib/git-branches.ts`). The op's link deadline is `BRANCH_UPDATE_TIMEOUT_MS`, longer than the merge's own timeout. A fake wrapper that gets a `prompt` through `runAgentCommand` needs `withPendingCommand` and `updateBranch`.
+- **Cleanup** (`cleanWorktrees` op, `POST /api/worktrees/cleanup`, the brush button of the Worktrees tab). A linked worktree is left over when a session is known to have run in it (or a subdirectory) since the directory was created (birthtime): the daemon records the cwd of every session it starts or adopts (`lib/hosts/session-cwds.ts`, `<agent dir>/omp-web/session-cwds.json`; entries whose directory is gone are dropped at the next record, and a stale one is harmless under the birthtime check), and archived sessions carry theirs. Sessions directory names are never evidence (`wt/sub` and a sibling `wt-sub` encode the same); a `.jsonl` in any directory sharing the worktree's encoded prefix keeps it. Sessions deleted before the record existed leave no evidence, so their worktrees stay. A worktree also stays while a listed session or a live channel has its cwd inside it: the session list and archives are read first; the rest of the op, which only runs git with its own timeouts, runs under `ChannelTable.holdStarts` (409 `session_starting` while a session is starting, an `open` or `adopt` that arrives during it waits, the live cwds, a waiting adoption's included, are read again right before `git worktree remove` via `removeWorktree`'s `stillRemovable`, and an adoption that waited for a cleanup which removed its directory is refused with 409 `cwd_removed`; a TUI runner that has not connected to the daemon is unknown to it). It uses `git worktree remove` without `--force`: a dirty or locked worktree, or one whose sessions directory cannot be read, comes back in `kept` with the message. The client passes its selected cwd in `keep`. The button first asks without `paths`, shows the list, and sends back the confirmed `paths`: only those are removed, and only while they are still left over.
 - Explorer and Git pair `explorerCwd` with its owning host. Each file tab instead retains its source host/cwd/session; relative links and downloads use that source after chat switches. Worktree caches, contexts and pending actions also include host identity.
 - Sessions whose cwd points at a removed worktree are inferred back into the main project instead of becoming a phantom project row.
 

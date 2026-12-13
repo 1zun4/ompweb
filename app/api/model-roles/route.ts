@@ -1,5 +1,6 @@
 import { invalidateModelsCache } from "@/lib/models-cache";
 import { readModelRoles, writeModelRoles } from "@/lib/omp/model-roles";
+import { disposeUtilityRpc } from "@/lib/omp/rpc-utility";
 
 export function GET() {
   try {
@@ -20,6 +21,10 @@ export async function PUT(request: Request) {
     ));
     writeModelRoles(roles);
     invalidateModelsCache();
+    // /api/models reads the default model from the utility process, which
+    // resolved the default role at startup; restart it so the next request
+    // reports the role just saved instead of the previous one (#602).
+    disposeUtilityRpc();
     return Response.json({ success: true, roles });
   } catch (error) {
     return Response.json({ error: String(error) }, { status: 400 });

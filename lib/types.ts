@@ -241,7 +241,6 @@ export type AgentConfirmPayload =
       kind: "send_to_session";
       from: SessionOriginRef;
       to: SessionOriginRef | null;
-      delivery: "prompt" | "steer" | "followUp";
       message: string;
     }
   | {
@@ -473,6 +472,7 @@ export interface SessionInfo {
   /** Registered logical identity; physical owner/cwd/projectRoot remain unchanged. */
   poolId?: string;
   projectId?: string;
+  scheduledPrompt?: { dueAt: number; usageReset: boolean };
 }
 
 /** Metadata for a gzip-compressed session in OMP's archive tree. */

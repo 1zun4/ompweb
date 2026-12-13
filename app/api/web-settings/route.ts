@@ -54,6 +54,13 @@ export async function PUT(req: Request) {
     patch.agentToolsEnabled = payload.agentToolsEnabled;
   }
 
+  if (payload.agentMessagesUnasked !== undefined) {
+    if (typeof payload.agentMessagesUnasked !== "boolean") {
+      return Response.json({ error: "agentMessagesUnasked must be a boolean", code: "invalid_settings" }, { status: 400 });
+    }
+    patch.agentMessagesUnasked = payload.agentMessagesUnasked;
+  }
+
   if (payload.agentToolChainDepth !== undefined) {
     if (!isAgentToolChainDepth(payload.agentToolChainDepth)) {
       return Response.json({ error: `agentToolChainDepth must be a whole number from ${MIN_AGENT_TOOL_CHAIN_DEPTH} to ${MAX_AGENT_TOOL_CHAIN_DEPTH} (0: no limit)`, code: "invalid_settings" }, { status: 400 });

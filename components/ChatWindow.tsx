@@ -451,7 +451,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
 
   const {
     loading, error, messages, entryIds, showPreCompactionHistory, streamState,
-    agentRunning, bashRunning, pendingBash, deferredBash, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, configuredThinkingLevel, observedThinkingLevel, thinkingLevelDisabled, fastModeEnabled, fastModeActive, slowModeSupported, slowModeEnabled, slowModeScope, usageLimit,
+    agentRunning, bashRunning, pendingBash, deferredBash, modelNames, modelList, modelsLoading, modelError, modelThinkingLevels, modelThinkingLevelMaps, configuredThinkingLevel, observedThinkingLevel, thinkingLevelDisabled, fastModeEnabled, fastModeActive, slowModeSupported, slowModeEnabled, slowModeScope, usageLimit, scheduledPrompt,
     externalRunActive,
     toolPreset, sessionToolPreset,
     liveModelMeta,
@@ -470,7 +470,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
     heldMessages, deleteHeldMessage, retryHeldMessage,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
-    handleThinkingLevelChange, handleFastModeChange, handleSlowModeChange, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, loadSlashCommands,
+    handleThinkingLevelChange, handleFastModeChange, handleSlowModeChange, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, cancelScheduledPrompt, sendScheduledPromptNow, loadSlashCommands,
     handleToolPresetChange,
     btw, askBtw,
     resolveUploadHost,
@@ -1093,6 +1093,9 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
       slowModeScope={slowModeScope}
       onSlowModeChange={session || isNew ? handleSlowModeChange : undefined}
       onAbortRetry={session ? handleAbortRetry : undefined}
+      scheduledPrompt={session ? scheduledPrompt : null}
+      onCancelScheduledPrompt={session ? cancelScheduledPrompt : undefined}
+      onSendScheduledPromptNow={session ? sendScheduledPromptNow : undefined}
       availableThinkingLevels={availableThinkingLevels}
       thinkingLevelMap={currentThinkingLevelMap}
       modelNameOverride={liveModelMeta?.name ?? null}

@@ -21,6 +21,7 @@ import * as events from "@/app/api/events/route";
 import * as eventsLink from "@/app/api/events/link/route";
 import * as fileIndex from "@/app/api/file-index/route";
 import * as filesPath from "@/app/api/files/[...path]/route";
+import * as gitBranches from "@/app/api/git/branches/route";
 import * as gitDiff from "@/app/api/git/diff/route";
 import * as gitStatus from "@/app/api/git/status/route";
 import * as githubRepo from "@/app/api/github-repo/route";
@@ -89,6 +90,7 @@ import * as webAuthSession from "@/app/api/web-auth/session/route";
 import * as webSettings from "@/app/api/web-settings/route";
 import * as windowsService from "@/app/api/windows-service/route";
 import * as worktrees from "@/app/api/worktrees/route";
+import * as worktreesCleanup from "@/app/api/worktrees/cleanup/route";
 import type { BrowserLinkData } from "@/lib/browser-link";
 import type { LinkSocketData } from "@/lib/hosts/hub";
 import type { MaintenanceSocketData } from "@/lib/hosts/maintenance-hub";
@@ -132,6 +134,7 @@ export const ROUTE_MODULES: Record<string, RouteModule> = {
   "events/link": eventsLink,
   "file-index": fileIndex,
   "files/[...path]": filesPath,
+  "git/branches": gitBranches,
   "git/diff": gitDiff,
   "git/status": gitStatus,
   "github-repo": githubRepo,
@@ -200,6 +203,7 @@ export const ROUTE_MODULES: Record<string, RouteModule> = {
   "web-settings": webSettings,
   "windows-service": windowsService,
   "worktrees": worktrees,
+  "worktrees/cleanup": worktreesCleanup,
 };
 
 const METHODS: Method[] = ["GET", "POST", "PUT", "PATCH", "DELETE"];

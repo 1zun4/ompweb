@@ -4,7 +4,8 @@ import { createContext, memo, use, useCallback, useId, useMemo, useRef, useState
 import type { AgentMessage, ExitedRpcSession, ManagedProject, ProjectLaunchConfig, SessionInfo } from "@/lib/types";
 import type { SubagentInfo } from "@/lib/subagent-types";
 import { formatExitedSessionNotice, useI18n } from "@/lib/i18n";
-import { ChevronDown, ChevronRight, Folder, GitBranch, MessageCircleQuestion, MoreHorizontal, Pencil, Pin, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Clock, Folder, GitBranch, MessageCircleQuestion, MoreHorizontal, Pencil, Pin, Plus } from "lucide-react";
+import { formatResetClock } from "./ChatInput-banners";
 import { Tooltip } from "./ui/primitives";
 import { ConfirmDialog } from "./ui/field";
 import { copyText } from "@/lib/clipboard";
@@ -1266,6 +1267,15 @@ const SessionItem = memo(function SessionItem({
                 </span>
               </>
             )}
+            {session.scheduledPrompt && (() => {
+              const time = formatResetClock(session.scheduledPrompt.dueAt, relativeTimeNow);
+              const label = session.scheduledPrompt.usageReset ? t("sessionSidebar.continuesAt", { time }) : t("sessionSidebar.scheduledPromptAt", { time });
+              return (
+                <span role="img" title={label} aria-label={label} style={{ display: "inline-flex", flexShrink: 0, marginLeft: 5, color: "var(--text-dim)" }}>
+                  <Clock size={11} strokeWidth={2.2} aria-hidden="true" />
+                </span>
+              );
+            })()}
             {isAwaitingInput && (
               <span role="img" title={t("sessionSidebar.awaitingInput")} aria-label={t("sessionSidebar.awaitingInput")} style={{ display: "inline-flex", flexShrink: 0, marginLeft: 5, color: "var(--accent)" }}>
                 <MessageCircleQuestion size={11} strokeWidth={2.2} aria-hidden="true" />

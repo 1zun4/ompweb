@@ -258,6 +258,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
   if (message.role === "user") {
     const user = message as UserMessage;
     if (user.origin) return <OriginMessageView message={user} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} forkDisabled={forkDisabled} onEdit={onEdit} editing={editing} editDisabled={editDisabled} />;
+    if (getMessageText(user.content) === USAGE_RESET_CONTINUATION && getMessageImages(user.content).length === 0) return <UsageResetDivider />;
     return <UserMessageView message={user} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} forkDisabled={forkDisabled} onEdit={onEdit} editing={editing} editDisabled={editDisabled} />;
   }
   if (message.role === "assistant") {
@@ -357,6 +358,20 @@ function ForkSessionButton({ entryId, editPrompt, onFork, forking, forkDisabled 
     </>
   );
 }
+const USAGE_RESET_CONTINUATION = "Your usage limit has reset. Continue the task from where you stopped.";
+
+function UsageResetDivider() {
+  const { t } = useI18n();
+  const line = <span aria-hidden="true" style={{ flex: 1, height: 1, background: "var(--border)" }} />;
+  return (
+    <div role="note" style={{ display: "flex", alignItems: "center", gap: 10, margin: "10px 0", color: "var(--text-dim)", fontSize: 11.5 }}>
+      {line}
+      <span style={{ whiteSpace: "nowrap" }}>{t("messageView.usageResetContinued")}</span>
+      {line}
+    </div>
+  );
+}
+
 function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork, forking, forkDisabled, onEdit, editing, editDisabled }: {
   message: UserMessage;
   cwd?: string;
