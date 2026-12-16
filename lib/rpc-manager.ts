@@ -3098,11 +3098,19 @@ export class AgentSessionWrapper {
         return this.editMessage(command.entryId);
 
       case "fork": {
-        // omp's `branch` is pi-web's fork: it creates a branched session file
-        // and switches this live process onto it (entryId must be a user
-        // message entry, matching the web UI's fork buttons).
+        // Two shapes, resolved by lib/chat-fork.ts: `clone` forks the whole
+        // session (the runner's bare `fork`, like the TUI's `/fork`, for the
+        // newest reply, which has no later prompt to branch at); otherwise
+        // omp's `branch` creates a branched session file at a user entry
+        // and switches this live process onto it.
         if (this.bashRunning) {
           throw new Error("Cannot fork while a shell command is running");
+        }
+        if (command.clone === true) {
+          const result = await this.proc.sendCommand<{ cancelled: boolean }>({ type: "fork" });
+          if (result.cancelled) return { cancelled: true };
+          const newSessionId = await this.refreshIdentityAfterSessionChange();
+          return { cancelled: false, newSessionId };
         }
         const result = await this.proc.sendCommand<{ text: string; cancelled: boolean }>({
           type: "branch",

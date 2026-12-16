@@ -4178,7 +4178,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // editPrompt: omp's `branch` drops the chosen user prompt from the fork and
   // returns its text — put it in the fork's composer (edit-and-resend).
-  const handleFork = useCallback(async (entryId: string, editPrompt: boolean) => {
+  const handleFork = useCallback(async (entryId: string, editPrompt: boolean, clone?: boolean) => {
     if (bashRunningRef.current || agentRunningRef.current || forkInFlightRef.current || editInFlightRef.current) return;
     const sid = sessionIdRef.current;
     if (!sid) return;
@@ -4188,6 +4188,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const result = await sendAgentCommand<{ cancelled?: boolean; newSessionId?: string; text?: string }>(sid, {
         type: "fork",
         entryId,
+        // The newest reply clones the whole session; entryId only names the
+        // row for the forking state (lib/chat-fork.ts, #365).
+        ...(clone ? { clone: true } : {}),
       });
       const { cancelled, newSessionId, text } = result ?? {};
       if (!cancelled && newSessionId) {
