@@ -233,7 +233,7 @@ interface CommittedTranscriptProps {
   isNew: boolean;
   forkingEntryId: string | null;
   editingEntryId: string | null;
-  handleFork: (entryId: string, editPrompt: boolean) => void;
+  handleFork: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   handleEdit: (entryId: string, content: string) => Promise<boolean>;
   modelNames: Record<string, string>;
   messageCwd: string | undefined;
@@ -313,6 +313,7 @@ const CommittedTranscript = memo(function CommittedTranscript({
         entryId={entryIds[idx]}
         forkEntryId={forkTarget?.entryId}
         forkEditsPrompt={forkTarget?.editPrompt}
+        forkClonesSession={forkTarget?.clone}
         onFork={canOfferFork ? handleFork : undefined}
         forking={forkingEntryId === forkTarget?.entryId}
         forkDisabled={historyMutationPending}
