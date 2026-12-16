@@ -20,6 +20,10 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 - **New sessions use the default model you just saved.** Saving OMP model roles now restarts the utility process that reports the default model, so a new session preselects the saved default right away instead of keeping the previous one until that process idled out (#602).
 - **Messages from other sessions reach a running session right away.** `send_to_session` steers the target's running turn instead of failing or waiting behind it until the turn ends; an idle target starts a new turn with the message.
 
+### Changed
+
+- **The pinned omp runner is omp 19.6.0.** `omp-runner.json` now pins the oh-my-pi fork release `v19.6.0-int.202612160633.g7ac8b26` (runner protocol 1, unchanged), replacing the 18.22.0 pin from 2026-11-17, so a fresh checkout, CI and a first install fetch the current runner instead of a month-old one.
+
 ## [v0.8.0] - 2026-12-02
 
 ### Added
