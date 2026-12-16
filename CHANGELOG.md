@@ -23,7 +23,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ### Changed
 
-- **The pinned omp runner is omp 19.7.0.** `omp-runner.json` now pins the oh-my-pi fork release `v19.7.0-int.202612161005.gbb29775`, replacing the 19.6.0 pin from earlier on 2026-12-16, so a fresh checkout, CI and a first install fetch the current runner.
+- **The pinned omp runner is omp 19.7.0.** `omp-runner.json` now pins the oh-my-pi fork release `v19.7.0-int.202612161202.g9a2e0a4`, replacing the earlier 19.7.0 pin from 2026-12-16, so a fresh checkout, CI and a first install fetch the current runner with the usage-account and usage-reset scheduled-prompt commands.
 
 ## [v0.8.0] - 2026-12-02
 
