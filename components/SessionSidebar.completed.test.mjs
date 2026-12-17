@@ -108,6 +108,29 @@ test("a session that finishes in the background shows the check until it is open
   assert.equal(localStorage.getItem(UNREAD_KEY), null, "opening it clears the persisted marker");
 });
 
+test("a new session finishing during a slow refresh keeps its unread check", async () => {
+  await mount();
+  const fetchBefore = globalThis.fetch;
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  globalThis.fetch = (url, init) => {
+    if (String(url) !== "/api/sessions") return fetchBefore(url, init);
+    globalThis.fetch = fetchBefore;
+    return pending;
+  };
+  try {
+    act(() => { window.dispatchEvent(new window.Event("online")); });
+    deliverRunning(["s-new"]);
+    deliverRunning([]);
+    sessions = [session("s-new", "New background task", 0), ...SESSIONS];
+    await act(async () => { release(Response.json({ sessions: SESSIONS })); });
+    await screen.findByText("New background task");
+    assert.ok(hasCheck("New background task"));
+  } finally {
+    globalThis.fetch = fetchBefore;
+  }
+});
+
 test("a session that finishes while it is open never shows the check", async () => {
   await mount({ selected: "s-open" });
   deliverRunning(["s-open"]);
