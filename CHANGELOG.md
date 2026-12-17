@@ -8,6 +8,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ### Added
 
+- **Download images from the image viewer.** The full-screen preview's toolbar now includes Download, using the original image rather than its thumbnail. External images may open in a new tab instead when the browser disallows cross-origin downloads.
 - **Find the default model setting.** Settings → AI Model Defaults now links directly to OMP Model Roles.
 - **Pick any branch in the worktree picker, and keep it updated.** The Worktrees tab and the new-session screen list local and `origin` branches next to the worktrees, with search, upstream, ahead/behind, uncommitted changes and a gone upstream. Picking a branch without a checkout creates its worktree; a branch that exists only on `origin` gets a local tracking branch, also when its name is typed into **New worktree…**. **No worktree** starts a session in the project root. A worktree's branch can be kept updated: before each prompt ompweb fetches `origin/<branch>` and fast-forwards or merges it, never rebases, and leaves a tree with uncommitted changes alone. A conflict is aborted and the agent is told which files conflict; a skipped update is reported the same way.
 - **Clean up worktrees whose sessions are gone.** The Worktrees tab has a cleanup button. It lists the worktrees whose sessions were all deleted or archived and removes them once you confirm. Branches are kept, and so are worktrees with uncommitted changes and worktrees no session ever ran in.
