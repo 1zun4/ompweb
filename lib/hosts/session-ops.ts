@@ -15,7 +15,7 @@ import { promisify } from "util";
 import { comparableProjectPath } from "../comparable-path";
 import { MAX_SESSION_SEARCH_QUERY_LENGTH, searchSessions as searchSessionContent } from "../session-content-search";
 import { mediaFilePath } from "../media-cache";
-import { OMP_NOT_FOUND, resolveOmpBin, wrapWindowsScript } from "../omp/omp-cli";
+import { guardedWindowsScriptCommand, OMP_NOT_FOUND, resolveOmpBin } from "../omp/omp-cli";
 import { listArchivedSessionInfos, restoreArchivedSession, restoreFailureStatus } from "../omp/archive";
 import {
   archiveSessionFileWithArtifacts,
@@ -383,18 +383,20 @@ function isUsageReadRequest(value: unknown): value is UsageReadRequest {
  * binary: `omp --export <sessionPath> <outPath>` (the output path is the first
  * positional argument; verified against oh-my-pi main.ts/flag-tables.ts).
  */
-async function runOmpExport(filePath: string, outputPath: string): Promise<void> {
+async function runOmpExport(filePath: string, outputPath: string): Promise<OpResult<void>> {
   const bin = resolveOmpBin();
-  if (!bin) {
-    throw new Error(OMP_NOT_FOUND);
-  }
-  const target = wrapWindowsScript(bin, ["--export", filePath, outputPath]);
+  if (!bin) return fail(500, "omp_not_found", OMP_NOT_FOUND);
+  // The session path sits under a workspace-derived directory name: through a `.cmd`/`.bat`
+  // launcher cmd.exe would read metacharacters in it as syntax, so refuse before spawning.
+  const target = guardedWindowsScriptCommand(bin, ["--export", filePath, outputPath]);
+  if (!target) return fail(400, "invalid_path", "A path in this export contains characters that cmd.exe reads as syntax");
   await execFileAsync(target.file, target.args, {
     cwd: tmpdir(),
     timeout: 60_000,
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
   });
+  return ok(undefined);
 }
 
 /** This machine's session and project files. */
@@ -720,12 +722,9 @@ export const sessionOps: SessionOps = {
     const fileName = `omp-session-${basename(filePath, ".jsonl")}.html`;
     const outputPath = join(tempDir, `${randomUUID()}.html`);
     try {
-      await runOmpExport(filePath, outputPath);
+      const exported = await runOmpExport(filePath, outputPath);
+      if (!exported.ok) return exported;
       return ok({ html: readFileSync(outputPath, "utf8"), fileName });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.includes(OMP_NOT_FOUND)) return fail(500, "omp_not_found", message);
-      throw error;
     } finally {
       rmSync(outputPath, { force: true });
     }
