@@ -468,7 +468,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
     sessionIdRef, messagesEndRef, scrollContainerRef, holdScrollPosition,
     handleSend, handleAbort, handleFork, handleEdit, handleModelChange, retrySession,
     handleSteer, handleFollowUp, handleAbortCompaction, handleCompact,
-    heldMessages, deleteHeldMessage, retryHeldMessage,
+    heldMessages, deleteHeldMessage, retryHeldMessage, followHeldMessages,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
     handleThinkingLevelChange, handleFastModeChange, handleSlowModeChange, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, cancelScheduledPrompt, sendScheduledPromptNow, loadSlashCommands,
@@ -1401,7 +1401,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
 
             {/* After the live turn, in submission order: what omp does not have yet. */}
             {heldMessages.map((held) => (
-              <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} onDelete={deleteHeldMessage} onRetry={retryHeldMessage} />
+              <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} onDelete={deleteHeldMessage} onRetry={retryHeldMessage} onReveal={followHeldMessages} />
             ))}
 
             <div ref={messagesEndRef} />
