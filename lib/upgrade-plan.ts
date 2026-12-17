@@ -80,9 +80,9 @@ async function candidateIdentity(version: string, includeNpm = true): Promise<{ 
     }
     const platforms = ["ompweb-omp-linux-x64", "ompweb-omp-linux-arm64", "ompweb-omp-darwin-x64", "ompweb-omp-darwin-arm64", "ompweb-omp-windows-x64.exe"];
     if (!platforms.every((name) => Object.hasOwn(assets, name))) throw new UpgradePlanError("release_integrity", "The candidate's omp runner release does not attach every platform's runner");
-  } else if (!Object.keys(assets).some((name) => name.startsWith("ompweb-omp-"))) {
-    throw new UpgradePlanError("release_integrity", "The candidate release neither attaches an omp runner nor names the fork release that does");
   }
+  // No `omp:` line and no attached runner: an operator-runner override (OMP_WEB_OMP_BIN) needs no runner pin, and
+  // preflight still refuses a pinned candidate whose runner it cannot verify, so the plan is not refused here.
   let pin = validateApprovedReleasePin({ version, releaseRepo: repo, assets, ...(runner ? { runner } : {}) }, version, repo);
   if (npmBytes !== null) {
     try {
