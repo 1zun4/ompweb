@@ -13,6 +13,7 @@ import { Alert } from "@/components/ui/field";
 import { ThemedSelect } from "@/components/ui/primitives";
 import { toast } from "@/components/ui/toast";
 import { useI18n } from "@/lib/i18n";
+import { isAgentToolChainDepth, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH } from "@/lib/agent-tool-limits";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { SettingsTabs, type SettingsTab, SETTINGS_CATEGORIES, getNormalizedActive } from "./SettingsTabs";
 import { copyText } from "@/lib/clipboard";
@@ -79,7 +80,7 @@ type NativeSettings = {
   autolearn?: { enabled?: boolean; autoContinue?: boolean; minToolCalls?: number };
   mnemopi?: { scoping?: "global" | "per-project" | "per-project-tagged"; autoRecall?: boolean; autoRetain?: boolean; noEmbeddings?: boolean };
   mcp?: { enableProjectConfig?: boolean; renderMarkdownResults?: boolean; notifications?: boolean; notificationDebounceMs?: number };
-  retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean };
+  retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean; continueAfterUsageReset?: boolean };
 };
 
 const nativeSelectStyle = {
@@ -167,6 +168,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "bash-override", tab: "safety", sectionKey: "settingsConfig.toolSafetyApprovals", labelKey: "settingsConfig.bashOverride", descKey: "settingsConfig.bashOverrideDesc", fallbackSection: "Tool Safety & Approvals", fallbackLabel: "Bash Override", fallbackDesc: "Override default approval policy specifically for terminal commands.", scope: "Native OMP" },
   { id: "extension-tool-requests", tab: "safety", sectionKey: "settingsConfig.toolSafetyApprovals", labelKey: "settingsConfig.extensionToolRequests", descKey: "settingsConfig.extensionToolRequestsDesc", fallbackSection: "Tool Safety & Approvals", fallbackLabel: "Extension Tool Requests", fallbackDesc: "Automatically approve extension tool authorization requests.", scope: "Native OMP" },
   // AI Model Defaults
+  { id: "default-model", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.defaultModel", descKey: "settingsConfig.defaultModelDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Default AI Model", fallbackDesc: "Choose the default model in OMP model roles.", scope: "Native OMP" },
   { id: "reasoning", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.reasoning", descKey: "settingsConfig.reasoningDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Reasoning", fallbackDesc: "Default effort level for thinking-capable models.", scope: "Native OMP" },
   { id: "auto-thinking-source", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.autoThinkingSource", descKey: "settingsConfig.autoThinkingSourceDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Auto Thinking Source", fallbackDesc: "Choose prompt classification or the publisher default with omp fallback.", scope: "Native OMP" },
   { id: "verbosity", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.verbosity", descKey: "settingsConfig.verbosityDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Verbosity", fallbackDesc: "Response detail level for supporting providers.", scope: "Native OMP" },
@@ -178,6 +180,8 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "continue-after-compaction", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.continueAfterCompaction", descKey: "settingsConfig.continueAfterCompactionDesc", fallbackSection: "Context Compaction", fallbackLabel: "Continue After Compaction", fallbackDesc: "Resume task execution after compaction completes.", scope: "Native OMP" },
   { id: "compaction-method-order", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactionMethodOrder", descKey: "settingsConfig.compactionMethodOrderDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compaction Method Order", fallbackDesc: "Preferred fallback order for automatic context maintenance; unavailable or failed methods advance to the next choice.", scope: "Native OMP" },
   { id: "compact-mid-turn", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactMidTurn", descKey: "settingsConfig.compactMidTurnDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compact Mid-Turn", fallbackDesc: "Check context limits between tool execution steps.", scope: "Native OMP" },
+  // Advisor
+  { id: "advisor-enabled", tab: "intelligence", sectionKey: "settingsConfig.advisor", labelKey: "settingsConfig.advisorEnabled", descKey: "settingsConfig.advisorEnabledDesc", fallbackSection: "Advisor", fallbackLabel: "Enable Advisor", fallbackDesc: "New sessions start with Advisor on. The advisor reviews the work independently without changing code.", scope: "Native OMP" },
   // Memory & Auto-Learn
   { id: "memory-backend", tab: "intelligence", sectionKey: "settingsConfig.memoryAutoLearn", labelKey: "settingsConfig.memoryBackend", descKey: "settingsConfig.memoryBackendDesc", fallbackSection: "Memory & Auto-Learn", fallbackLabel: "Memory Backend", fallbackDesc: "Where durable knowledge is stored across sessions.", scope: "Native OMP" },
   { id: "enable-auto-learn", tab: "intelligence", sectionKey: "settingsConfig.memoryAutoLearn", labelKey: "settingsConfig.enableAutoLearn", descKey: "settingsConfig.enableAutoLearnDesc", fallbackSection: "Memory & Auto-Learn", fallbackLabel: "Enable Auto-Learn", fallbackDesc: "Capture reusable lessons after completed runs.", scope: "Native OMP" },
@@ -189,6 +193,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "automatic-retry", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.retryToggle", descKey: "settingsConfig.retryToggleDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Automatic Retry", fallbackDesc: "Retry failed turns automatically.", scope: "Native OMP" },
   { id: "max-attempts", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.maxAttempts", descKey: "settingsConfig.maxAttemptsDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Max Attempts", fallbackDesc: "Retry limit before giving up.", scope: "Native OMP" },
   { id: "model-fallback", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.modelFallback", descKey: "settingsConfig.modelFallbackDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Model Fallback", fallbackDesc: "Fall back to alternative model when retries exhaust.", scope: "Native OMP" },
+  { id: "continue-after-usage-reset", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.continueAfterUsageReset", descKey: "settingsConfig.continueAfterUsageResetDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Continue automatically when a usage limit resets", fallbackDesc: "When a turn stops on a usage limit, send a continuation message once the limit resets.", scope: "Native OMP" },
   // Agents
   { id: "agent-roster", tab: "agents", sectionKey: "settingsConfig.agentsTitle", labelKey: "settingsTabs.agents.label", descKey: "settingsTabs.agents.description", fallbackSection: "Agents", fallbackLabel: "Agent roster", fallbackDesc: "Browse enabled agents filtered by name and source.", scope: "Native OMP" },
   { id: "agent-model", tab: "agents", sectionKey: "settingsConfig.agentsTitle", labelKey: "agentsConfig.modelRoles", descKey: "modelsConfig.modelRolesDesc", fallbackSection: "Agents", fallbackLabel: "Agent model", fallbackDesc: "Model mapping and reasoning effort per agent role.", scope: "Native OMP" },
@@ -205,6 +210,8 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   // Windows Background Service & System Tray
   { id: "auto-resume-sessions", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.autoResumeSessions", descKey: "settingsConfig.autoResumeSessionsDesc", fallbackSection: "System", fallbackLabel: "Resume running sessions after a restart", fallbackDesc: "When omp-web restarts while agents are working, restart those sessions and tell each agent: \"Session interrupted and resumed. Continue as you would have done without the interruption.\" Work in progress at the moment of the restart, such as a running command, is lost." },
   { id: "agent-tools-cross-session", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentTools", descKey: "settingsConfig.agentToolsDesc", fallbackSection: "System", fallbackLabel: "Agent tools (cross-session)", fallbackDesc: "Allow cross-session tools and GitHub tools for watching and reading issues and pull requests, writing comments and threads, and managing Actions workflow runs. Requires the GitHub CLI (gh) installed and logged in on this server." },
+  { id: "agent-tool-chain-depth", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentToolChainDepth", descKey: "settingsConfig.agentToolChainDepthDesc", fallbackSection: "System", fallbackLabel: "Agent-to-agent chain limit", fallbackDesc: "How many times sessions may pass a message on to each other with new_session or send_to_session before the chain is stopped as a loop. A message you send to a session starts its count again. 0 turns the limit off; the rate limit of 20 calls a minute per session still applies." },
+  { id: "agent-messages-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentMessagesUnasked", descKey: "settingsConfig.agentMessagesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent messages from other hosts without asking", fallbackDesc: "Let sessions on another host send messages with send_to_session to sessions on this machine, or on a host that does not allow agent starts, without a confirmation each time. Off: each such message asks in the sending session first." },
   { id: "github-writes-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubWritesUnasked", descKey: "settingsConfig.githubWritesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent GitHub writes without asking", fallbackDesc: "Let agents post comments, reply in review threads and resolve threads through this server's gh login without a confirmation each time. Off: each of those comment and thread writes asks in the session first." },
   { id: "github-actions-dispatch", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsDispatch", descKey: "settingsConfig.githubActionsDispatchDesc", fallbackSection: "System", fallbackLabel: "Dispatch workflows", fallbackDesc: "Choose whether agents may start GitHub Actions workflows." },
   { id: "github-actions-cancel", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsCancel", descKey: "settingsConfig.githubActionsCancelDesc", fallbackSection: "System", fallbackLabel: "Cancel workflow runs", fallbackDesc: "Choose whether agents may cancel running GitHub Actions workflows." },
@@ -280,6 +287,10 @@ function SearchResultsList({ results, query, onSelect }: { results: SearchResult
 function AutoResumeSessionsSetting() {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // While a save is in flight the toggle is disabled, like the notification
+  // toggles below: two overlapping PUTs can resolve out of order and leave
+  // the UI showing the opposite of the server value.
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/api/web-settings")
@@ -289,8 +300,10 @@ function AutoResumeSessionsSetting() {
     return () => { alive = false; };
   }, []);
   const change = async (next: boolean) => {
+    if (saving) return;
     const previous = enabled;
     setEnabled(next);
+    setSaving(true);
     try {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
@@ -301,11 +314,13 @@ function AutoResumeSessionsSetting() {
     } catch (error) {
       setEnabled(previous);
       toast.error(t("settingsConfig.autoResumeSessionsSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <NativeSetting searchId="auto-resume-sessions" label={t("settingsConfig.autoResumeSessions")} description={t("settingsConfig.autoResumeSessionsDesc")}>
-      <ToggleSwitch checked={enabled === true} disabled={enabled === null} onChange={(next) => void change(next)} />
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
 }
@@ -315,6 +330,13 @@ function AutoResumeSessionsSetting() {
 function AgentToolsSetting() {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // While a save is in flight the toggle is disabled, like the notification
+  // toggles below: two overlapping PUTs can resolve out of order and leave
+  // the UI showing the opposite of the server value. This one is a security
+  // boundary — a user who believes they turned cross-session agent tools off
+  // while the server left them on has silently granted agents those tools —
+  // so a second click must wait for the first save to settle.
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/api/web-settings")
@@ -324,8 +346,10 @@ function AgentToolsSetting() {
     return () => { alive = false; };
   }, []);
   const change = async (next: boolean) => {
+    if (saving) return;
     const previous = enabled;
     setEnabled(next);
+    setSaving(true);
     try {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
@@ -336,16 +360,18 @@ function AgentToolsSetting() {
     } catch (error) {
       setEnabled(previous);
       toast.error(t("settingsConfig.agentToolsSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <NativeSetting searchId="agent-tools-cross-session" label={t("settingsConfig.agentTools")} description={t("settingsConfig.agentToolsDesc")}>
-      <ToggleSwitch checked={enabled === true} disabled={enabled === null} onChange={(next) => void change(next)} />
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
 }
 
-function GithubWritesSetting() {
+function UnaskedSetting({ name, searchId }: { name: "agentMessagesUnasked" | "githubWritesUnasked"; searchId: string }) {
   const { t } = useI18n();
   // null until loaded, and after a failed load: showing "off" there could hide writes the server allows.
   const [enabled, setEnabled] = useState<boolean | null>(null);
@@ -355,12 +381,12 @@ function GithubWritesSetting() {
     try {
       const res = await fetch("/api/web-settings");
       if (!res.ok) return null;
-      const data: { githubWritesUnasked?: boolean } = await res.json();
-      return typeof data.githubWritesUnasked === "boolean" ? data.githubWritesUnasked : null;
+      const value = ((await res.json()) as Partial<Record<typeof name, unknown>>)[name];
+      return typeof value === "boolean" ? value : null;
     } catch {
       return null;
     }
-  }, []);
+  }, [name]);
   useEffect(() => {
     let alive = true;
     void load().then((value) => { if (alive) setEnabled(value); });
@@ -373,19 +399,19 @@ function GithubWritesSetting() {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ githubWritesUnasked: next }),
+        body: JSON.stringify({ [name]: next }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
     } catch (error) {
       setEnabled(null);
-      toast.error(t("settingsConfig.githubWritesUnaskedSaveFailed"), error instanceof Error ? error.message : String(error));
+      toast.error(t(`settingsConfig.${name}SaveFailed`), error instanceof Error ? error.message : String(error));
       setEnabled(await load());
     } finally {
       setSaving(false);
     }
   };
   return (
-    <NativeSetting searchId="github-writes-unasked" label={t("settingsConfig.githubWritesUnasked")} description={t("settingsConfig.githubWritesUnaskedDesc")}>
+    <NativeSetting searchId={searchId} label={t(`settingsConfig.${name}`)} description={t(`settingsConfig.${name}Desc`)}>
       <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
@@ -462,6 +488,100 @@ function GithubActionsPermissionsSetting() {
       />
     </NativeSetting>
   ));
+}
+
+/** Server-side omp-web setting (lib/web-settings.ts agentToolChainDepth): the cross-session loop cap (#591), 0 for none. */
+function AgentToolChainDepthSetting() {
+  const { t } = useI18n();
+  // The saved value; undefined until loaded.
+  const [saved, setSaved] = useState<number | undefined>(undefined);
+  // What the field shows while it is being edited; saved on blur or Enter.
+  const [draft, setDraft] = useState("");
+  // Blocks a second change until the save lands: two PUTs in flight could finish out of order.
+  const [saving, setSaving] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // The server's value, or undefined (the field stays disabled) when it cannot be read.
+  const load = async (): Promise<number | undefined> => {
+    try {
+      const res = await fetch("/api/web-settings");
+      const data = res.ok ? (await res.json()) as { agentToolChainDepth?: number } : null;
+      return typeof data?.agentToolChainDepth === "number" ? data.agentToolChainDepth : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const show = (value: number | undefined) => {
+    if (!mounted.current) return;
+    setSaved(value);
+    setDraft(value === undefined ? "" : String(value));
+  };
+  useEffect(() => {
+    void load().then((value) => { if (value !== undefined) show(value); });
+  }, []);
+  const commit = async () => {
+    if (saved === undefined || saving) return;
+    const next = draft.trim() === "" ? Number.NaN : Number(draft);
+    // An out-of-range or fractional entry goes back to the saved value rather than reaching the server.
+    if (!isAgentToolChainDepth(next)) {
+      setDraft(String(saved));
+      return;
+    }
+    if (next === saved) {
+      setDraft(String(saved));
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/web-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentToolChainDepth: next }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSaved(next);
+      setDraft(String(next));
+    } catch (error) {
+      toast.error(t("settingsConfig.agentToolChainDepthSaveFailed"), error instanceof Error ? error.message : String(error));
+      // The PUT may have been saved before its answer was lost: show what the server holds, not the old value.
+      show(await load());
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  };
+  return (
+    <NativeSetting searchId="agent-tool-chain-depth" label={t("settingsConfig.agentToolChainDepth")} description={t("settingsConfig.agentToolChainDepthDesc")}>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={MIN_AGENT_TOOL_CHAIN_DEPTH}
+        max={MAX_AGENT_TOOL_CHAIN_DEPTH}
+        step={1}
+        aria-label={t("settingsConfig.agentToolChainDepth")}
+        value={draft}
+        disabled={saved === undefined || saving}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+          if (event.key === "Escape" && saved !== undefined) setDraft(String(saved));
+        }}
+        style={{
+          width: 80,
+          height: "var(--control-height)",
+          padding: "0 10px",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius-control)",
+          background: "var(--bg)",
+          color: "var(--text)",
+          fontSize: "var(--text-sm)",
+        }}
+      />
+    </NativeSetting>
+  );
 }
 
 const UPLOAD_RETENTION_CHOICES: readonly (number | null)[] = [null, 7, 30, 90];
@@ -1030,6 +1150,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
   } = useSpeechSynthesis();
   const [searchQuery, setSearchQuery] = useState("");
   const [highlightId, setHighlightId] = useState<string | null>(null);
+  const openModelRolesRef = useRef(false);
   const [submitBehavior, setSubmitBehavior] = useState<SubmitDuringRunBehavior>(() => getSubmitDuringRunBehavior());
   const [wordCompletion, setWordCompletion] = useState<WordCompletionMode>(() => getWordCompletionMode());
   const connectionDiagnostics = useConnectionDiagnosticsEnabled();
@@ -1237,12 +1358,14 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
   }, [trimmedQuery, t, nativeSettings?.defaultThinkingLevel]);
 
   const openSearchResult = useCallback((result: SearchResult) => {
+    openModelRolesRef.current = false;
     startTransition(() => onSelectTab(result.tab));
     setHighlightId(result.kind === "setting" ? result.id : null);
     setSearchQuery("");
   }, [onSelectTab]);
 
   const handleSelectTab = useCallback((tab: SettingsTab) => {
+    openModelRolesRef.current = false;
     startTransition(() => onSelectTab(tab));
   }, [onSelectTab]);
 
@@ -1623,6 +1746,9 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                   <p className="settings-content-subtitle" style={{ margin: "4px 0 16px", fontSize: "var(--text-md)", color: "var(--text-muted)", lineHeight: 1.45 }}>{t("settingsConfig.modelDefaultsDesc")}</p>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10, width: "100%" }}>
+                  <NativeSetting searchId="default-model" label={t("settingsConfig.defaultModel")} description={t("settingsConfig.defaultModelDesc")} scope="Native OMP">
+                    <button type="button" id="open-omp-model-roles" aria-labelledby="open-omp-model-roles" aria-label={t("settingsConfig.openOmpSettings")} className="settings-back ui-focus-ring" onClick={() => { openModelRolesRef.current = true; onSelectTab("providers"); }}>{t("settingsConfig.openOmpSettings")}</button>
+                  </NativeSetting>
                   <NativeSetting searchId="reasoning" label={t("settingsConfig.reasoning")} description={t("settingsConfig.reasoningDesc")} scope="Native OMP">
                     <ThemedSelect
                       style={nativeSelectStyle}
@@ -1694,7 +1820,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                   <h2 className="display-serif" style={{ fontSize: 22, fontWeight: 600, margin: 0, color: "var(--text)", letterSpacing: "-0.01em" }}>{t("settingsTabs.providers.label")}</h2>
                   <p className="settings-content-subtitle" style={{ margin: "4px 0 16px", fontSize: 13, color: "var(--text-muted)", lineHeight: 1.45 }}>{t("settingsTabs.providers.description")}</p>
                 </div>
-                <ModelsConfig embedded onClose={onClose} onSaved={onModelsSaved} />
+                <ModelsConfig embedded onClose={onClose} onSaved={onModelsSaved} initialModelRoles={openModelRolesRef.current} />
               </div>
             )}
 
@@ -1752,6 +1878,20 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                       <ToggleSwitch
                         checked={nativeSettings?.compaction?.midTurnEnabled ?? true}
                         onChange={(checked) => patchSection("compaction", { midTurnEnabled: checked })}
+                      />
+                    </NativeSetting>
+                  </div>
+                </section>
+
+                {/* Advisor Section */}
+                <section style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border)", paddingTop: 18, width: "100%" }}>
+                  <div className="settings-section-title" style={{ fontSize: 13.5, fontWeight: 600, margin: 0 }}>{t("settingsConfig.advisor")}</div>
+                  <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12.5, lineHeight: 1.45 }}>{t("settingsConfig.advisorDesc")}</p>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4, width: "100%" }}>
+                    <NativeSetting searchId="advisor-enabled" label={t("settingsConfig.advisorEnabled")} description={t("settingsConfig.advisorEnabledDesc")} scope="Native OMP">
+                      <ToggleSwitch
+                        checked={nativeSettings?.advisor?.enabled ?? false}
+                        onChange={(checked) => patchSection("advisor", { enabled: checked })}
                       />
                     </NativeSetting>
                   </div>
@@ -1839,6 +1979,12 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                         onChange={(checked) => patchSection("retry", { modelFallback: checked })}
                       />
                     </NativeSetting>
+                    <NativeSetting searchId="continue-after-usage-reset" label={t("settingsConfig.continueAfterUsageReset")} description={t("settingsConfig.continueAfterUsageResetDesc")} scope="Native OMP">
+                      <ToggleSwitch
+                        checked={nativeSettings?.retry?.continueAfterUsageReset ?? true}
+                        onChange={(checked) => patchSection("retry", { continueAfterUsageReset: checked })}
+                      />
+                    </NativeSetting>
                   </div>
                 </section>
               </div>
@@ -1874,7 +2020,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     </NativeSetting>
                   </div>
                 )}
-                {panelsUnavailable ? remoteUnavailable : <McpConfig cwd={panelCwd} sessionId={sessionId} liveOnly={remoteHost} />}
+                {panelsUnavailable ? remoteUnavailable : <McpConfig key={panelCwd ?? ""} cwd={panelCwd} sessionId={sessionId} liveOnly={remoteHost} />}
                 {!cwd && <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12 }}>{t("settingsConfig.selectWorkspaceForMcp")}</p>}
               </div>
             )}
@@ -1958,7 +2104,11 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
 
                 <AgentToolsSetting />
 
-                <GithubWritesSetting />
+                <AgentToolChainDepthSetting />
+
+                <UnaskedSetting name="agentMessagesUnasked" searchId="agent-messages-unasked" />
+
+                <UnaskedSetting name="githubWritesUnasked" searchId="github-writes-unasked" />
 
                 <GithubActionsPermissionsSetting />
 

@@ -39,6 +39,20 @@ export function wrapWindowsScript(bin: string, args: string[]): { file: string; 
   }
   return { file: bin, args };
 }
+
+/** Characters `cmd.exe` interprets as command syntax when passing an unquoted argument to a `.cmd`/`.bat` launcher. */
+export const CMD_META_RE = /[&|<>^%!"\r\n\0]/;
+
+/**
+ * Spawn target for `bin args`, or null when a Windows script launcher would route an argument
+ * cmd.exe reads as syntax through `cmd.exe /c`. A real `.exe` spawns directly with no shell, so
+ * such arguments stay inert argv and pass through unchanged.
+ */
+export function guardedWindowsScriptCommand(bin: string, args: string[]): { file: string; args: string[] } | null {
+  const target = wrapWindowsScript(bin, args);
+  return target.file !== bin && args.some((arg) => CMD_META_RE.test(arg)) ? null : target;
+}
+
 // Retry missing binaries and failed version probes after a short backoff so
 // a later install or repair is picked up without a web server restart.
 const MISS_TTL_MS = 30_000;
@@ -177,7 +191,9 @@ export function resolveOmpBin(fresh = false): string | null {
 /** Return the installed CLI version, using file metadata to invalidate cached
  * results without launching omp on every visit. An expiry covers opaque
  * launchers; concurrent callers share a probe. */
-export function getOmpVersion(): Promise<string | null> {
+export function getOmpVersion(fresh = false): Promise<string | null> {
+  // fresh: a probe of its own, past the miss caches; one in flight may have looked before the binary arrived.
+  if (fresh) { binMissAt = 0; versionMiss = null; return probeOmpVersion(); }
   versionProbe ??= probeOmpVersion().finally(() => {
     versionProbe = null;
   });

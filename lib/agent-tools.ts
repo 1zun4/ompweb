@@ -3,6 +3,7 @@ import type { HostToolDefinition } from "./pi-types";
 import { formatSessionOriginHeader, type MessageOrigin, type SessionOriginRef } from "./message-origin";
 import type { AgentConfirmPayload } from "./types";
 import { isRecord } from "./type-guards";
+import { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, MAX_AGENT_TOOL_CHAIN_DEPTH, UNLIMITED_AGENT_TOOL_CHAIN_DEPTH } from "./agent-tool-limits";
 import { startsUnasked, type AgentToolHost } from "./agent-tool-hosts";
 import { GITHUB_TOOL_DEFINITIONS, GITHUB_TOOL_NAMES, executeGithubTool, type GithubToolOps } from "./github/tools";
 
@@ -53,18 +54,12 @@ export const AGENT_TOOL_DEFINITIONS: HostToolDefinition[] = [
   {
     name: "send_to_session",
     description:
-      "Send a message to another omp-web session by ID. If the target is not running it is resumed first, as when a user opens it. Delivered messages carry trusted source metadata and explicitly tell the receiving agent they were not typed by the user.",
+      "Send a message to another omp-web session by ID. If the target is not running it is resumed first, as when a user opens it. An idle target starts a new turn with it; a running target gets it as a steer of its current turn. Delivered messages carry trusted source metadata and explicitly tell the receiving agent they were not typed by the user.",
     parameters: {
       type: "object",
       properties: {
         sessionId: { type: "string", description: "Target session ID (see list_sessions)." },
         message: { type: "string", description: "Message to deliver to the target session." },
-        delivery: {
-          type: "string",
-          description:
-            "How to deliver while the target is running: \"prompt\" starts a new turn (only when the target is idle), \"steer\" steers the running turn, \"followUp\" queues after it. Defaults to \"prompt\".",
-          enum: ["prompt", "steer", "followUp"],
-        },
         wait: {
           type: "boolean",
           description:
@@ -82,12 +77,8 @@ export const AGENT_TOOL_DEFINITIONS: HostToolDefinition[] = [
 export const MAX_AGENT_TOOL_MESSAGE_CHARS = 100_000;
 /** Per-source rate cap: a runaway agent cannot spam sessions faster than this. */
 export const MAX_AGENT_TOOL_CALLS_PER_MINUTE = 20;
-/**
- * Chain-depth cap: a delivery from session A to session B makes B's depth
- * A's depth + 1. A ping-pong (A→B→A→B…) therefore stops at the cap instead
- * of looping forever. A session never touched by an agent tool has depth 0.
- */
-export const MAX_AGENT_TOOL_CHAIN_DEPTH = 5;
+/** Chain-depth cap: see lib/agent-tool-limits.ts. */
+export { DEFAULT_AGENT_TOOL_CHAIN_DEPTH, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH, UNLIMITED_AGENT_TOOL_CHAIN_DEPTH } from "./agent-tool-limits";
 export const DEFAULT_WAIT_TIMEOUT_MS = 120_000;
 export const MAX_WAIT_TIMEOUT_MS = 300_000;
 
@@ -119,13 +110,16 @@ export interface AgentToolCreateSessionInput {
 
 export interface AgentToolDeliverInput {
   sessionId: string;
-  /** Already sender-attributed by executeAgentTool. */
-  message: string;
   clientMessageId: string;
-  origin: MessageOrigin;
-  delivery: "prompt" | "steer" | "followUp";
+  /** The sender-attributed message and its origin for the delivery deliver picks. */
+  attribute(delivery: AgentToolDeliverResult["delivery"]): { message: string; origin: MessageOrigin };
   wait: boolean;
   waitTimeoutMs: number;
+  /**
+   * Called once the target accepted the message, before any wait for its turn: the hop is recorded
+   * then, so a person writing to the target during the wait ends the chain instead of being overwritten.
+   */
+  onAccepted?: () => void;
 }
 
 export interface AgentToolDeliverResult {
@@ -155,6 +149,8 @@ export interface AgentToolSessionOps {
   deliver(input: AgentToolDeliverInput): Promise<AgentToolDeliverResult>;
   /** The host a session lives on; null when no host has it. */
   sessionHostId(sessionId: string): Promise<string | null>;
+  /** The `agentMessagesUnasked` setting. */
+  messagesUnasked(): boolean;
   /** The GitHub tools' `gh` runner, host list and write setting. */
   github: GithubToolOps;
 }
@@ -170,12 +166,22 @@ export interface AgentToolContext {
   sourceHostLabel: string;
   /** The off-by-default Settings gate (lib/web-settings agentToolsEnabled). */
   enabled: boolean;
+  /** The chain-depth cap (lib/web-settings agentToolChainDepth); 0 is no cap, DEFAULT_AGENT_TOOL_CHAIN_DEPTH when absent. */
+  maxChainDepth?: number;
   guard: AgentToolGuard;
   /** Ask the calling session's user; resolves false when declined or the dialog is dropped. */
   confirm(title: string, payload?: AgentConfirmPayload): Promise<boolean>;
   /** Aborted by omp's host_tool_cancel for this call; a GitHub write checks it last, before posting. */
   signal?: AbortSignal;
 }
+
+interface ChainState {
+  depth: number;
+  /** Sessions the chain passed through, newest last, each with its epoch when the hop was made. */
+  hops: ReadonlyArray<{ sessionId: string; epoch: number }>;
+}
+
+const EMPTY_CHAIN: ChainState = { depth: 0, hops: [] };
 
 /**
  * Loop + spam guard. Two independent mechanisms, because neither alone
@@ -184,7 +190,10 @@ export interface AgentToolContext {
  */
 export class AgentToolGuard {
   private callsBySource = new Map<string, number[]>();
-  private depthBySession = new Map<string, number>();
+  /** Each session's current chain: its depth and the sessions it came through, newest last. */
+  private chains = new Map<string, ChainState>();
+  /** Bumped by every message from a person (resetDepth); a hop recorded under an older epoch is stale. */
+  private epochs = new Map<string, number>();
   private readonly now: () => number;
 
   constructor(now: () => number = Date.now) {
@@ -204,33 +213,74 @@ export class AgentToolGuard {
     this.callsBySource.set(sourceSessionId, recent);
   }
 
+  /**
+   * Hops of the chain that reached `sessionId`, counted since the last time a
+   * person wrote to any session on it (#591). A hop through a session whose
+   * epoch moved on since (resetDepth) is stale: the chain restarts after it.
+   */
+  private current(sessionId: string): ChainState {
+    const state = this.chains.get(sessionId);
+    if (!state) return EMPTY_CHAIN;
+    for (let i = state.hops.length - 1; i >= 0; i--) {
+      const hop = state.hops[i]!;
+      if ((this.epochs.get(hop.sessionId) ?? 0) !== hop.epoch) {
+        const hops = state.hops.slice(i + 1);
+        return { depth: hops.length, hops };
+      }
+    }
+    return state;
+  }
+
   depthFor(sessionId: string): number {
-    return this.depthBySession.get(sessionId) ?? 0;
+    return this.current(sessionId).depth;
   }
 
   /**
-   * Depth a delivery from `source` to `target` would give `target`.
-   * Throws when that depth would exceed the cap. The depth is only
-   * recorded (setDepth) after a successful delivery, so a rejected or
+   * Depth a delivery from `source` would give its target.
+   * Throws when that depth would exceed the cap (`limit` 0: no cap, the depth is still tracked). The depth is only
+   * recorded (recordDelivery) once the target accepts the message, so a rejected or
    * failed call never advances the chain.
    */
-  checkChainDepth(sourceSessionId: string): number {
+  checkChainDepth(sourceSessionId: string, limit = DEFAULT_AGENT_TOOL_CHAIN_DEPTH): number {
     const depth = this.depthFor(sourceSessionId) + 1;
-    if (depth > MAX_AGENT_TOOL_CHAIN_DEPTH) {
+    if (limit !== UNLIMITED_AGENT_TOOL_CHAIN_DEPTH && depth > limit) {
       throw new Error(
-        `Agent tool chain depth limit exceeded (${MAX_AGENT_TOOL_CHAIN_DEPTH}): sessions messaging each other in a loop are stopped here.`,
+        `Agent tool chain depth limit exceeded (${limit}): sessions messaging each other in a loop are stopped here. `
+          + "A message from the user to any session in the chain resets it; the limit is set in Settings → System.",
       );
     }
     return depth;
   }
 
+  /** `source` delivered to `target`: the target continues the source's chain one hop further. Returns the target's depth. */
+  recordDelivery(sourceSessionId: string, targetSessionId: string): number {
+    const from = this.current(sourceSessionId);
+    const hop = { sessionId: sourceSessionId, epoch: this.epochs.get(sourceSessionId) ?? 0 };
+    // Only the newest hops can still be found stale; beyond the largest cap the exact path no longer matters.
+    const hops = [...from.hops, hop].slice(-MAX_AGENT_TOOL_CHAIN_DEPTH);
+    const depth = from.depth + 1;
+    this.chains.set(targetSessionId, { depth, hops });
+    return depth;
+  }
+
+  /** Seeds a depth with no recorded path (tests). */
   setDepth(sessionId: string, depth: number): void {
-    this.depthBySession.set(sessionId, depth);
+    this.chains.set(sessionId, { depth, hops: [] });
+  }
+
+  /**
+   * A person wrote to the session: the agent-to-agent chain ends there, for
+   * the session itself and for every session whose chain passed through it.
+   */
+  resetDepth(sessionId: string): void {
+    this.chains.delete(sessionId);
+    this.epochs.set(sessionId, (this.epochs.get(sessionId) ?? 0) + 1);
   }
 
   reset(): void {
     this.callsBySource.clear();
-    this.depthBySession.clear();
+    this.chains.clear();
+    this.epochs.clear();
   }
 }
 
@@ -245,7 +295,7 @@ function sourceRef(ctx: AgentToolContext): SessionOriginRef {
 }
 
 function sessionOrigin(
-  ctx: AgentToolContext,
+  from: SessionOriginRef,
   tool: "send_to_session" | "new_session",
   delivery: "prompt" | "steer" | "followUp",
 ): MessageOrigin {
@@ -253,7 +303,7 @@ function sessionOrigin(
     v: 1,
     kind: "session",
     sentAt: new Date().toISOString(),
-    session: { ...sourceRef(ctx), tool, delivery },
+    session: { ...from, tool, delivery },
   };
 }
 
@@ -303,13 +353,6 @@ function parseModel(args: Record<string, unknown>): { provider?: string; modelId
     throw new Error("Agent tool arguments \"provider\" and \"modelId\" must be provided together.");
   }
   return { provider, modelId };
-}
-
-function parseDelivery(args: Record<string, unknown>): "prompt" | "steer" | "followUp" {
-  const delivery = args.delivery;
-  if (delivery === undefined || delivery === null) return "prompt";
-  if (delivery === "prompt" || delivery === "steer" || delivery === "followUp") return delivery;
-  throw new Error("Agent tool argument \"delivery\" must be \"prompt\", \"steer\", or \"followUp\".");
 }
 
 function parseWait(args: Record<string, unknown>): { wait: boolean; waitTimeoutMs: number } {
@@ -382,7 +425,7 @@ export async function executeAgentTool(
 
   if (toolName === "new_session") {
     ctx.guard.checkRate(ctx.sourceSessionId);
-    const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId);
+    ctx.guard.checkChainDepth(ctx.sourceSessionId, ctx.maxChainDepth);
     if (record.shareWorkspace !== undefined && typeof record.shareWorkspace !== "boolean") {
       throw new Error('Agent tool argument "shareWorkspace" must be a boolean.');
     }
@@ -398,7 +441,8 @@ export async function executeAgentTool(
     const requestedHost = optionalString(record, "host");
     const host = resolveHost(ops.listHosts(), requestedHost ?? ctx.sourceHostId);
     if (shareWorkspace && host.id !== ctx.sourceHostId) throw new Error("shareWorkspace requires the calling session's host.");
-    const origin = prompt ? sessionOrigin(ctx, "new_session", "prompt") : undefined;
+    const from = sourceRef(ctx);
+    const origin = prompt ? sessionOrigin(from, "new_session", "prompt") : undefined;
     let declined = false;
     let declinedHost: AgentToolHost | undefined;
     let created: AgentToolCreateSessionResult;
@@ -417,7 +461,7 @@ export async function executeAgentTool(
         if (startsUnasked(target, ctx.sourceHostId)) return true;
         const allowed = await ctx.confirm(`Start a session on ${target.label} in ${cwd}?`, {
           kind: "new_session",
-          from: sourceRef(ctx),
+          from,
           host: { id: target.id, label: target.label },
           cwd,
           name: name ?? null,
@@ -437,21 +481,21 @@ export async function executeAgentTool(
         hostId: target.id, hostLabel: target.label, cwd,
       };
     }
-    ctx.guard.setDepth(created.sessionId, depth);
+    ctx.guard.recordDelivery(ctx.sourceSessionId, created.sessionId);
     return created;
   }
 
   // send_to_session
-  ctx.guard.checkRate(ctx.sourceSessionId);
+  const from = sourceRef(ctx);
+  ctx.guard.checkRate(from.id);
   const sessionId = parseSessionId(requiredString(record, "sessionId"));
-  if (sessionId === ctx.sourceSessionId) {
+  if (sessionId === from.id) {
     throw new Error("Agent tool \"send_to_session\" cannot target the calling session itself.");
   }
   const message = requiredString(record, "message");
   checkMessageLength(message, "message");
-  const delivery = parseDelivery(record);
   const { wait, waitTimeoutMs } = parseWait(record);
-  const depth = ctx.guard.checkChainDepth(ctx.sourceSessionId);
+  ctx.guard.checkChainDepth(from.id, ctx.maxChainDepth);
   const sessions = await ops.listSessions();
   const targetSession = sessions.find((session) => session.id === sessionId);
   const hosts = ops.listHosts();
@@ -467,15 +511,14 @@ export async function executeAgentTool(
   } : null;
   // A remote agent reaching a session on another machine asks first, as new_session does.
   if (ctx.sourceHostId !== "local" && targetHostId !== ctx.sourceHostId
-    && !(targetHost && startsUnasked(targetHost, ctx.sourceHostId))) {
+    && !(targetHost && startsUnasked(targetHost, ctx.sourceHostId)) && !ops.messagesUnasked()) {
     const sourceLabel = hosts.find((host) => host.id === ctx.sourceHostId)?.label ?? ctx.sourceHostLabel;
     const allowed = await ctx.confirm(
       `Send a message from a session on ${sourceLabel} to session ${sessionId} on ${targetHost?.label ?? targetHostId}?`,
       {
         kind: "send_to_session",
-        from: sourceRef(ctx),
+        from,
         to: targetRef,
-        delivery,
         message,
       },
     );
@@ -483,20 +526,28 @@ export async function executeAgentTool(
       return {
         accepted: false, declined: true, targetSessionId: sessionId,
         targetSessionName: targetSession?.name ?? null, targetSession: targetRef,
-        delivery, waited: false, responseText: null,
+        waited: false, responseText: null,
       };
     }
   }
-  const origin = sessionOrigin(ctx, "send_to_session", delivery);
+  let recorded = false;
+  const recordHop = () => {
+    if (recorded) return;
+    recorded = true;
+    ctx.guard.recordDelivery(from.id, sessionId);
+  };
   const result = await ops.deliver({
     sessionId,
-    message: `${formatSessionOriginHeader(origin)}\n\n${message}`,
     clientMessageId: randomUUID(),
-    origin,
-    delivery,
+    attribute: (delivery) => {
+      const origin = sessionOrigin(from, "send_to_session", delivery);
+      return { message: `${formatSessionOriginHeader(origin)}\n\n${message}`, origin };
+    },
     wait,
     waitTimeoutMs,
+    onAccepted: recordHop,
   });
-  ctx.guard.setDepth(sessionId, depth);
+  // An implementation that never calls onAccepted still records the hop once the delivery returns.
+  recordHop();
   return { ...result, targetSessionName: targetSession?.name ?? null, targetSession: targetRef };
 }

@@ -1,3 +1,5 @@
+import { createHash } from "crypto";
+import { parseJsonWithinLimit, RequestBodyTooLargeError } from "./bounded-form-data";
 import { pooledWorkspaceForSession } from "./hosts/pool-starts";
 import { isValidSessionId } from "./session-file-references-core";
 import { isLinkUp, type Host } from "./hosts/host";
@@ -87,6 +89,23 @@ export function opErrorResponse(result: Extract<OpResult<unknown>, { ok: false }
   return Response.json({ error: result.error, code: result.code }, { status: result.status });
 }
 
+/** Strong, quoted ETag from the inputs that identify one response body. */
+export function strongEtag(identity: string): string {
+  return `"${createHash("sha256").update(identity).digest("hex").slice(0, 32)}"`;
+}
+
+/** Whether an `If-None-Match` header covers `etag` (`*` always does). Uses the
+ *  weak comparison RFC 9110 §13.1.2 requires, so a proxy that weakens our
+ *  strong tag (`W/"…"`) still gets its 304. */
+export function ifNoneMatchSatisfied(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const expected = etag.replace(/^W\//, "");
+  return header.split(",").some((candidate) => {
+    const value = candidate.trim();
+    return value === "*" || value.replace(/^W\//, "") === expected;
+  });
+}
+
 /** Uniform JSON error body used by most API routes. A host link failure keeps
  * its status (503 offline, 504 timeout) and code; a session whose host is
  * offline answers 503 `{hostOffline: true}`, plus its `delivery` for an agent
@@ -101,5 +120,15 @@ export function apiErrorResponse(error: unknown, status = 500): Response {
     );
   }
   return Response.json({ error: String(error) }, { status });
+}
+
+export async function requestJson(request: Request, maxBytes: number): Promise<{ body: unknown } | { response: Response }> {
+  try {
+    return { body: await parseJsonWithinLimit<unknown>(request, maxBytes) };
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) return { response: Response.json({ error: "Request body is too large", code: "request_too_large" }, { status: 413 }) };
+    if (error instanceof SyntaxError || error instanceof TypeError) return { response: Response.json({ error: "Invalid JSON request body", code: "invalid_json" }, { status: 400 }) };
+    throw error;
+  }
 }
 

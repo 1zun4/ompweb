@@ -118,7 +118,7 @@ export function capacityFromInterval(
   };
 }
 
-function mountPath(text: string): string {
+export function mountPath(text: string): string {
   return text.replace(/\\([0-7]{3})/g, (_, octal: string) => String.fromCharCode(parseInt(octal, 8)));
 }
 

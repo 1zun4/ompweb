@@ -1,6 +1,7 @@
 // Session/project operations shared by API routes and the authenticated host daemon.
-// Session reads take IDs, never paths; pooled preparation takes registered paths
-// derived by server admission, never browser-supplied filesystem authority.
+// Session reads take IDs, never paths; usage reads take only paths this host lists itself
+// (`inventorySessionFiles` plus each session's artifact transcripts); pooled preparation takes
+// registered paths derived by server admission, never browser-supplied filesystem authority.
 // Live-wrapper work (RPC sends, stopping a child) stays in the routes on main.
 // No `next/*` or `@/` imports: the daemon loads this through plain jiti.
 import { randomUUID } from "crypto";
@@ -9,11 +10,12 @@ import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, re
 import * as fsRuntime from "fs";
 import { homedir, tmpdir } from "os";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
+import { setImmediate as nextTurn } from "timers/promises";
 import { promisify } from "util";
 import { comparableProjectPath } from "../comparable-path";
 import { MAX_SESSION_SEARCH_QUERY_LENGTH, searchSessions as searchSessionContent } from "../session-content-search";
 import { mediaFilePath } from "../media-cache";
-import { OMP_NOT_FOUND, resolveOmpBin, wrapWindowsScript } from "../omp/omp-cli";
+import { guardedWindowsScriptCommand, OMP_NOT_FOUND, resolveOmpBin } from "../omp/omp-cli";
 import { listArchivedSessionInfos, restoreArchivedSession, restoreFailureStatus } from "../omp/archive";
 import {
   archiveSessionFileWithArtifacts,
@@ -21,13 +23,19 @@ import {
   listSessionIdsForRestore,
   deleteSessionFileWithArtifacts,
   getLeafEntryId,
+  inventorySessionFiles,
+  isGone,
+  listSessionArtifactTranscripts,
   loadSessionFile,
   MAX_SESSION_LOAD_BYTES,
   parseTitleSlotLine,
   readSessionHeaderSync,
+  scanSessionInfoCached,
   setSessionTitle,
   writeSessionFileAtomicSync,
 } from "../omp/session-files";
+import { readModelsConfig } from "../omp/models-config";
+import { getSessionsDir } from "../omp/paths";
 import { preparePoolProject, type PreparedPoolProject } from "../pooled-projects";
 import { projectIdentityKey, sessionPathKey } from "../paths";
 import {
@@ -42,6 +50,7 @@ import {
 } from "../project-registry";
 import {
   buildSessionContext,
+  buildSessionContextSummary,
   getSessionContextBoundary,
   getSessionEntries,
   getSessionEntriesForDisplayAsync,
@@ -58,9 +67,11 @@ import {
 } from "../session-reader";
 import type { SessionHistoryCursor } from "../session-sync";
 import { extractSubagentHistory, readCompletionArtifact, readSubagentTranscriptPage, resolveSubagentArtifact, subagentTranscriptPath } from "../subagent-history";
-import { SUBAGENT_ID_RE } from "../subagent-types";
+import { isValidSubagentId } from "../subagent-types";
 import { isRecord } from "../type-guards";
 import type { ArchivedSessionInfo, ManagedProject, ProjectLaunchConfig, SessionContext, SessionInfo, SessionTitleSource } from "../types";
+import { invalidateUsageCache, parseSessionUsage, USAGE_PARSER_VERSION } from "../usage-service";
+import type { UsageReadRequest, UsageRecord, UsageRecordsPage, UsageSessionStamps, UsageTranscriptIndex, UsageTranscriptRecords, UsageTranscriptStamp } from "../usage-types";
 import { resolveProject } from "../worktree";
 
 export type OpResult<T> = { ok: true; value: T } | { ok: false; status: number; code: string; error: string };
@@ -68,6 +79,9 @@ export type OpResult<T> = { ok: true; value: T } | { ok: false; status: number; 
 export interface SessionReadOptions {
   deferThinking: boolean;
   deferMedia: boolean;
+  /** Navigation-only shape (`?meta=1`): `context` is null and `info` carries
+   *  the branch's model/thinking level and the conversation's activity time. */
+  meta?: boolean;
 }
 
 export interface ContextReadOptions extends SessionReadOptions {
@@ -82,10 +96,17 @@ export interface ContextReadOptions extends SessionReadOptions {
 /** `GET /api/sessions/[id]` minus the route's `sessionId` and live `agent`. */
 export interface SessionReadValue {
   filePath: string;
-  info: Omit<SessionInfo, "lastMessageAt" | "projectRoot" | "projectKey" | "worktreeBranch">;
+  info: Omit<SessionInfo, "projectRoot" | "projectKey" | "worktreeBranch"> & {
+    /** `?meta=1` only: the branch's model choice and reasoning level. */
+    model?: SessionContext["model"];
+    thinkingLevel?: string;
+    observedThinkingLevel?: string;
+    configuredThinkingLevel?: string;
+  };
   leafId: string | null;
   tree: unknown[];
-  context: SessionContext;
+  /** null in the `?meta=1` navigation shape. */
+  context: SessionContext | null;
 }
 
 export interface ProjectUpdate {
@@ -134,6 +155,11 @@ export interface SessionOps {
   /** Input origin and cloneRoot must come from the server's registered pool project. */
   preparePoolProject(input: Parameters<typeof preparePoolProject>[0]): Promise<OpResult<PreparedPoolProject>>;
   validateCwd(path: string): Promise<OpResult<{ cwd: string; projectRoot: string; projectKey?: string }>>;
+  /** Every transcript usage is counted from (sessions and their artifact transcripts), stamped. `refresh` drops the
+   * parse cache, so the reads that follow price with the current `models.yml`. */
+  listUsageTranscripts(refresh: boolean): Promise<OpResult<UsageTranscriptIndex>>;
+  /** Usage records of listed transcripts, as many as fit one answer. */
+  readUsageRecords(requests: UsageReadRequest[]): Promise<OpResult<UsageRecordsPage>>;
 }
 
 const execFileAsync = promisify(execFile);
@@ -151,17 +177,6 @@ const reservedRestores = new Set<string>();
 const MAX_RESERVED_RESTORES = 256;
 /** Claim tokens whose restore is running in this process, set before its first await. */
 const runningRestores = new Set<string>();
-
-const SUBAGENT_ID_MAX_LENGTH = 100;
-
-// Subagent ids are AdjectiveNoun names, optionally dotted for nested spawns
-// (OMP allocates hierarchical ids like `Parent.Child`). The grammar bounds the
-// value, rejects empty segments and traversal forms, and guarantees the joined
-// path cannot escape the sibling dir; symlink escapes are additionally blocked
-// by realpath confinement (resolveSubagentArtifact).
-export function isValidSubagentId(subagentId: string): boolean {
-  return SUBAGENT_ID_RE.test(subagentId) && subagentId.length <= SUBAGENT_ID_MAX_LENGTH;
-}
 
 /** Header-less files: tell "too large" from "missing or malformed" (the bounded header read returns null for both). */
 function unreadableSession(filePath: string): OpResult<never> {
@@ -187,6 +202,27 @@ function branchPreviewForEntry(entry: { id?: string; type?: string; message?: un
   if (!text) text = message.role === "assistant" ? "[assistant]" : "message";
   const role = message.role === "user" || message.role === "assistant" ? message.role : undefined;
   return { ...(role ? { role } : {}), text };
+}
+
+/** First `{type:"text"}` block's text in a message content array ("" when none). */
+function textBlockText(content: readonly unknown[]): string {
+  for (const block of content) {
+    if (block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block && typeof block.text === "string") {
+      return block.text;
+    }
+  }
+  return "";
+}
+
+/** `info.firstMessage`: the first user message's text, with the "(no messages)" fallback. */
+function firstUserMessageText(messages: ReadonlyArray<{ role?: string; content?: unknown }>): string {
+  const message = messages.find((entry) => entry.role === "user");
+  if (!message) return "(no messages)";
+  const content = message.content;
+  const text = typeof content === "string"
+    ? content
+    : Array.isArray(content) ? textBlockText(content) : "";
+  return text || "(no messages)";
 }
 
 /**
@@ -297,23 +333,70 @@ function normalizeCwd(cwd: string): string {
   return isAbsolute(cwd) ? cwd : resolve(cwd);
 }
 
+/** One `readUsageRecords` answer holds at most `bytes` of serialized records and stops growing after `ms`. A transcript
+ * with more goes out in slices, so no answer comes near the link's 64 MiB result limit. */
+export const USAGE_PAGE_LIMITS = { bytes: 8 * 1024 * 1024, ms: 10_000 };
+
+/** Null for a path that is gone, empty or not a file. Any other stat failure throws: unreadable is not gone. */
+function usageStamp(path: string): UsageTranscriptStamp | null {
+  let stats: Stats;
+  try {
+    stats = statSync(path);
+  } catch (error) {
+    if (isGone(error)) return null;
+    throw error;
+  }
+  return stats.isFile() && stats.size > 0 ? { path, mtimeMs: stats.mtimeMs, size: stats.size } : null;
+}
+
+/** A transcript's usage, whole, and what each record weighs serialized. Null when it was deleted since it was stamped;
+ * any other read failure throws. A record no answer has room for is no usage a transcript can hold: it is left out, like
+ * any malformed line. Prices are read here, with no await before the parse caches them under the transcript's stamp. */
+function usageRecords(path: string, session: string): { records: UsageRecord[]; sizes: number[] } | null {
+  let records: UsageRecord[];
+  try {
+    records = parseSessionUsage(path, readModelsConfig(), session, true);
+  } catch (error) {
+    if (isGone(error)) return null;
+    throw error;
+  }
+  const sizes = records.map((record) => Buffer.byteLength(JSON.stringify(record)));
+  if (sizes.every((size) => size <= USAGE_PAGE_LIMITS.bytes)) return { records, sizes };
+  const fits = (_: unknown, index: number) => sizes[index] <= USAGE_PAGE_LIMITS.bytes;
+  return { records: records.filter(fits), sizes: sizes.filter(fits) };
+}
+
+/** Main stores what the usage ops answer as the whole truth: it drops the rows of every transcript they leave out or
+ * report missing. So a directory or transcript that cannot be read fails the op. */
+function usageUnreadable(error: unknown): OpResult<never> {
+  return fail(500, "usage_unreadable", `Usage transcripts could not be read: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+function isUsageReadRequest(value: unknown): value is UsageReadRequest {
+  return isRecord(value) && typeof value.session === "string"
+    && Array.isArray(value.paths) && value.paths.every((path) => typeof path === "string")
+    && (value.skip === undefined || (typeof value.skip === "number" && Number.isSafeInteger(value.skip) && value.skip >= 0));
+}
+
 /**
  * Render a session to self-contained HTML by shelling out to the user's omp
  * binary: `omp --export <sessionPath> <outPath>` (the output path is the first
  * positional argument; verified against oh-my-pi main.ts/flag-tables.ts).
  */
-async function runOmpExport(filePath: string, outputPath: string): Promise<void> {
+async function runOmpExport(filePath: string, outputPath: string): Promise<OpResult<void>> {
   const bin = resolveOmpBin();
-  if (!bin) {
-    throw new Error(OMP_NOT_FOUND);
-  }
-  const target = wrapWindowsScript(bin, ["--export", filePath, outputPath]);
+  if (!bin) return fail(500, "omp_not_found", OMP_NOT_FOUND);
+  // The session path sits under a workspace-derived directory name: through a `.cmd`/`.bat`
+  // launcher cmd.exe would read metacharacters in it as syntax, so refuse before spawning.
+  const target = guardedWindowsScriptCommand(bin, ["--export", filePath, outputPath]);
+  if (!target) return fail(400, "invalid_path", "A path in this export contains characters that cmd.exe reads as syntax");
   await execFileAsync(target.file, target.args, {
     cwd: tmpdir(),
     timeout: 60_000,
     maxBuffer: 4 * 1024 * 1024,
     windowsHide: true,
   });
+  return ok(undefined);
 }
 
 /** This machine's session and project files. */
@@ -329,7 +412,7 @@ export const sessionOps: SessionOps = {
   },
   listSessionIdsForRestore: async () => listSessionIdsForRestore(),
 
-  async readSession(id, { deferThinking, deferMedia: deferToolResultImages }) {
+  async readSession(id, { deferThinking, deferMedia: deferToolResultImages, meta }) {
     const filePath = await resolveSessionPath(id);
     if (!filePath) return sessionNotFound();
     try {
@@ -341,14 +424,21 @@ export const sessionOps: SessionOps = {
       const displayEntries = await getSessionEntriesForDisplayAsync(filePath, { skipToolResultImages: deferToolResultImages });
       const leafId = getLeafEntryId(displayEntries);
       const tree = projectTreeForResponse(buildSessionTree(displayEntries));
-      const context = buildSessionContext(displayEntries, leafId, { deferThinking, deferToolResultImages });
+      // ?meta=1 is the navigation shape: the tree and leaf the native client
+      // reads from this route, without the second transcript copy. The context
+      // stays on /api/sessions/[id]/context, which defers media/thinking and
+      // answers 304. Without the parameter the historical shape is unchanged.
+      const context = meta ? null : buildSessionContext(displayEntries, leafId, { deferThinking, deferToolResultImages });
+      const summary = meta ? buildSessionContextSummary(displayEntries, leafId, { deferThinking, deferToolResultImages }) : null;
+      // Same scan the session list uses (memoized on size+mtime), so the
+      // detail's activity time cannot diverge from the sidebar's.
+      const lastMessageAt = meta ? scanSessionInfoCached(filePath)?.lastMessageAt?.toISOString() : undefined;
 
       let modified = header.timestamp ?? new Date().toISOString();
       try { modified = statSync(filePath).mtime.toISOString(); } catch { /* use header timestamp */ }
       const parentSessionId = header.parentSession
         ? await resolveParentSessionId(header.parentSession)
         : undefined;
-      const firstUser = context.messages.find((m) => m.role === "user");
       const info = {
         path: filePath,
         id: header.id,
@@ -356,14 +446,18 @@ export const sessionOps: SessionOps = {
         name: header.title,
         created: header.timestamp,
         modified,
-        messageCount: context.messages.length,
-        firstMessage: firstUser
-          ? (() => {
-              const c = (firstUser as { content: unknown }).content;
-              return typeof c === "string" ? c : (Array.isArray(c) ? (c.find((b: { type: string }) => b.type === "text") as { text: string } | undefined)?.text ?? "" : "") || "(no messages)";
-            })()
-          : "(no messages)",
+        messageCount: context ? context.messages.length : summary!.messageCount,
+        firstMessage: context ? firstUserMessageText(context.messages) : summary!.firstMessage,
         parentSessionId,
+        // The meta shape has no `context`, so the branch's model/thinking
+        // level and the conversation's activity time ride in `info` instead.
+        ...(summary ? {
+          model: summary.model,
+          thinkingLevel: summary.thinkingLevel,
+          observedThinkingLevel: summary.observedThinkingLevel,
+          configuredThinkingLevel: summary.configuredThinkingLevel,
+          ...(lastMessageAt ? { lastMessageAt } : {}),
+        } : {}),
       };
       return ok({ filePath, info, leafId, tree, context });
     } catch (error) {
@@ -628,12 +722,9 @@ export const sessionOps: SessionOps = {
     const fileName = `omp-session-${basename(filePath, ".jsonl")}.html`;
     const outputPath = join(tempDir, `${randomUUID()}.html`);
     try {
-      await runOmpExport(filePath, outputPath);
+      const exported = await runOmpExport(filePath, outputPath);
+      if (!exported.ok) return exported;
       return ok({ html: readFileSync(outputPath, "utf8"), fileName });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (message.includes(OMP_NOT_FOUND)) return fail(500, "omp_not_found", message);
-      throw error;
     } finally {
       rmSync(outputPath, { force: true });
     }
@@ -664,7 +755,7 @@ export const sessionOps: SessionOps = {
       const next = upsertProject(loadProjectRegistry(), projectRoot, new Date().toISOString(), launchConfig);
       saveProjectRegistry(next);
       const entry = next.projects.find((p) => comparableProjectPath(p.path) === comparableProjectPath(projectRoot))!;
-      return ok({ path: entry.path, addedAt: entry.addedAt, launchConfig: entry.launchConfig });
+      return ok({ path: entry.path, addedAt: entry.addedAt, alias: entry.alias, sortOrder: entry.sortOrder, pinOrder: entry.pinOrder, launchConfig: entry.launchConfig });
     } catch (error) {
       if (error instanceof ProjectPathError) return fail(400, error.code, error.message);
       throw error;
@@ -805,5 +896,65 @@ export const sessionOps: SessionOps = {
       return fail(400, "invalid_request", "Invalid pool project preparation input");
     }
     return preparePoolProject(input);
+  },
+
+  async listUsageTranscripts(refresh) {
+    if (typeof refresh !== "boolean") return fail(400, "invalid_request", "refresh must be a boolean");
+    if (refresh) invalidateUsageCache();
+    try {
+      const sessions: UsageSessionStamps[] = [];
+      for (const [index, session] of inventorySessionFiles(getSessionsDir()).entries()) {
+        if (index > 0 && index % 50 === 0) await nextTurn();
+        const transcripts = [session, ...listSessionArtifactTranscripts(session, true)].flatMap((path) => usageStamp(path) ?? []);
+        if (transcripts.length > 0) sessions.push({ session, transcripts });
+      }
+      return ok({ parserVersion: USAGE_PARSER_VERSION, sessions });
+    } catch (error) {
+      return usageUnreadable(error);
+    }
+  },
+
+  async readUsageRecords(requests) {
+    if (!Array.isArray(requests) || !requests.every(isUsageReadRequest)) {
+      return fail(400, "invalid_request", "Usage reads must be a list of { session, paths, skip? }");
+    }
+    const started = Date.now();
+    const files: UsageTranscriptRecords[] = [];
+    const missing: string[] = [];
+    let bytes = 0;
+    try {
+      const sessions = new Set(inventorySessionFiles(getSessionsDir()));
+      for (const { session, paths, skip = 0 } of requests) {
+        const transcripts = sessions.has(session) ? new Set([session, ...listSessionArtifactTranscripts(session, true)]) : null;
+        for (const [at, path] of paths.entries()) {
+          if (files.length > 0 && Date.now() - started > USAGE_PAGE_LIMITS.ms) return ok({ files, missing });
+          // Stamped before parsing: a write that lands during the parse changes the stamp and is read again next time.
+          const stamp = transcripts?.has(path) ? usageStamp(path) : null;
+          const usage = stamp && usageRecords(path, session);
+          if (!stamp || !usage) {
+            missing.push(path);
+            continue;
+          }
+          const { records, sizes } = usage;
+          const from = at === 0 ? Math.min(skip, records.length) : 0;
+          let end = from;
+          let room = USAGE_PAGE_LIMITS.bytes - bytes;
+          while (end < records.length && sizes[end] <= room) room -= sizes[end++];
+          // Sliced only when it must be: a transcript that does not fit behind the others waits for the next answer.
+          if (end < records.length && files.length > 0) return ok({ files, missing });
+          bytes = USAGE_PAGE_LIMITS.bytes - room;
+          const sent = from === 0 && end === records.length ? records : records.slice(from, end);
+          if (end < records.length) {
+            files.push({ ...stamp, records: sent, more: true });
+            return ok({ files, missing });
+          }
+          files.push({ ...stamp, records: sent });
+          await nextTurn();
+        }
+      }
+    } catch (error) {
+      return usageUnreadable(error);
+    }
+    return ok({ files, missing });
   },
 };

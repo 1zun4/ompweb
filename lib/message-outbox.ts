@@ -548,11 +548,13 @@ export async function runOutboxCommand(sessionId: string, command: Record<string
 
   const now = Date.now();
   const database = db();
-  pruneDelivered(database, now - KEEP_DELIVERED_MS);
   const keys = sessionKeys(sessionId);
   let result: AddResult;
   try {
     result = database.transaction((): AddResult => {
+      // Inside the add's own write lock: a separate autocommit DELETE took the lock a second time per add, and failing
+      // to get it (busy past busy_timeout with several servers adding at once) failed the whole add with a 500.
+      pruneDelivered(database, now - KEEP_DELIVERED_MS);
       const concurrent = row(id);
       if (concurrent) {
         if (!entryBelongsToSession(concurrent, sessionId)) return { kind: "conflict" };
@@ -1111,8 +1113,11 @@ async function refused(entry: Row, response: Response, sent: boolean): Promise<O
   // Nothing reached omp: the session's entries wait for the host's next hello.
   if (body.hostOffline === true && (!sent || body.delivery === "refused")) return "offline";
   // A timed-out status read (`session_state_timeout`, e.g. omp busy streaming) is the preflight, not the message.
+  // `session_unresponsive` with `sent` false is the same shape: the wrapper recycled a child that answered nothing,
+  // so no byte of this entry was written and the retry starts the fresh child.
   if (body.code === "session_busy" || body.code === "session_restarting"
-    || (!sent && (body.code === "host_timeout" || body.code === "host_sessions_unavailable" || body.code === "session_state_timeout"))) return retry(entry);
+    || (!sent && (body.code === "host_timeout" || body.code === "host_sessions_unavailable"
+      || body.code === "session_state_timeout" || body.code === "session_unresponsive"))) return retry(entry);
   // Only a missing session can be an archived one; any other 404 (an upload that is gone, say) is that refusal.
   if (!sent && response.status === 404 && body.code === "session_not_found") {
     const archive = await archiveState(entry.session_id);

@@ -16,6 +16,7 @@ import { Tooltip, Collapsible, CollapsibleTrigger } from "./ui/primitives";
 import { ConfirmDialog } from "./ui/field";
 import { useCopyFeedback } from "@/hooks/useCopyFeedback";
 import { formatCompactNumber } from "@/lib/format";
+import { stripLineSuffix } from "@/lib/file-links";
 import { TaskResultPanel } from "./MessageView-task-panel";
 import { HubResultPanel } from "./MessageView-hub-panel";
 import { OriginMessageView } from "./OriginMessageView";
@@ -95,6 +96,10 @@ const MAX_MARKDOWN_CHARS = 100_000;
 // Cap the user "sent" bubble's height so an abnormally long message does not
 // push the conversation off screen; overflow scrolls inside the bubble.
 const USER_BUBBLE_MAX_HEIGHT = 300;
+// A text-only user message collapses to a single-line preview by default (the
+// existing "Show full input" toggle expands it). Messages with images keep the
+// taller cap so their thumbnails stay visible while collapsed.
+const USER_BUBBLE_COLLAPSED_HEIGHT = "calc(var(--chat-user-font-size) * var(--chat-line-height) + 16px)";
 
 function formatMessageSize(chars: number): string {
   return chars >= 1_000_000 ? `${(chars / 1_000_000).toFixed(1)} MB` : `${Math.round(chars / 1_000)} KB`;
@@ -170,7 +175,9 @@ interface Props {
   forkEntryId?: string;
   /** Forking puts the branched prompt back into the composer (edit-and-resend). */
   forkEditsPrompt?: boolean;
-  onFork?: (entryId: string, editPrompt: boolean) => void;
+  /** Forking clones the whole session (the newest reply; see lib/chat-fork.ts). */
+  forkClonesSession?: boolean;
+  onFork?: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
   onEdit?: (entryId: string, content: string) => Promise<boolean>;
@@ -233,6 +240,7 @@ export function areMessageViewPropsEqual(prev: Props, next: Props): boolean {
     && Object.is(prev.entryId, next.entryId)
     && Object.is(prev.forkEntryId, next.forkEntryId)
     && Object.is(prev.forkEditsPrompt, next.forkEditsPrompt)
+    && Object.is(prev.forkClonesSession, next.forkClonesSession)
     && Object.is(prev.onFork, next.onFork)
     && Object.is(prev.forking, next.forking)
     && Object.is(prev.forkDisabled, next.forkDisabled)
@@ -249,14 +257,15 @@ export function areMessageViewPropsEqual(prev: Props, next: Props): boolean {
     && (!prev.isStreaming || Object.is(prev.liveTokensPerSecond, next.liveTokensPerSecond));
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, forkEntryId, forkEditsPrompt, onFork, forking, forkDisabled, onEdit, editing, editDisabled, showTimestamp, prevTimestamp, sessionId, toolCallsDefaultCollapsed = true, expandThinkingByDefault = false, hideThinking = false, sourceBlockIndices, liveTokensPerSecond }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, forkEntryId, forkEditsPrompt, forkClonesSession, onFork, forking, forkDisabled, onEdit, editing, editDisabled, showTimestamp, prevTimestamp, sessionId, toolCallsDefaultCollapsed = true, expandThinkingByDefault = false, hideThinking = false, sourceBlockIndices, liveTokensPerSecond }: Props) {
   if (message.role === "user") {
     const user = message as UserMessage;
     if (user.origin) return <OriginMessageView message={user} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} forkDisabled={forkDisabled} onEdit={onEdit} editing={editing} editDisabled={editDisabled} />;
+    if (getMessageText(user.content) === USAGE_RESET_CONTINUATION && getMessageImages(user.content).length === 0) return <UsageResetDivider />;
     return <UserMessageView message={user} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} forkDisabled={forkDisabled} onEdit={onEdit} editing={editing} editDisabled={editDisabled} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} forkEntryId={forkEntryId} forkEditsPrompt={forkEditsPrompt} onFork={onFork} forking={forking} forkDisabled={forkDisabled} toolCallsDefaultCollapsed={toolCallsDefaultCollapsed} expandThinkingByDefault={expandThinkingByDefault} hideThinking={hideThinking} sourceBlockIndices={sourceBlockIndices} liveTokensPerSecond={liveTokensPerSecond} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} forkEntryId={forkEntryId} forkEditsPrompt={forkEditsPrompt} forkClonesSession={forkClonesSession} onFork={onFork} forking={forking} forkDisabled={forkDisabled} toolCallsDefaultCollapsed={toolCallsDefaultCollapsed} expandThinkingByDefault={expandThinkingByDefault} hideThinking={hideThinking} sourceBlockIndices={sourceBlockIndices} liveTokensPerSecond={liveTokensPerSecond} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -300,12 +309,14 @@ function imageBlockSrc(img: ImageContent): string {
  * omp's `branch` command accepts a user-message entry only (an assistant entry
  * answers "Invalid entry ID for branching"), so `entryId` is the branch point
  * resolved by `resolveForkTargets` — for an assistant reply, the next user
- * prompt, so the reply stays in the fork's history.
+ * prompt, so the reply stays in the fork's history. The newest reply has no
+ * next prompt, so it clones the whole session instead (`clone`, #365).
  */
-function ForkSessionButton({ entryId, editPrompt, onFork, forking, forkDisabled }: {
+function ForkSessionButton({ entryId, editPrompt, clone, onFork, forking, forkDisabled }: {
   entryId: string;
   editPrompt: boolean;
-  onFork: (entryId: string, editPrompt: boolean) => void;
+  clone?: boolean;
+  onFork: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
 }) {
@@ -324,7 +335,7 @@ function ForkSessionButton({ entryId, editPrompt, onFork, forking, forkDisabled 
       description={t(editPrompt ? "messageView.forkConfirmEditBody" : "messageView.forkConfirmBody")}
       confirmLabel={t("messageView.newSession")}
       cancelLabel={t("chatInput.cancel")}
-      onConfirm={() => { setConfirmingId(null); if (!blocked) onFork(entryId, editPrompt); }}
+      onConfirm={() => { setConfirmingId(null); if (!blocked) onFork(entryId, editPrompt, clone); }}
     />
     <Tooltip content={forking ? t("messageView.creatingSession") : t("messageView.newSessionTitle")}>
       <button
@@ -352,13 +363,27 @@ function ForkSessionButton({ entryId, editPrompt, onFork, forking, forkDisabled 
     </>
   );
 }
+const USAGE_RESET_CONTINUATION = "Your usage limit has reset. Continue the task from where you stopped.";
+
+function UsageResetDivider() {
+  const { t } = useI18n();
+  const line = <span aria-hidden="true" style={{ flex: 1, height: 1, background: "var(--border)" }} />;
+  return (
+    <div role="note" style={{ display: "flex", alignItems: "center", gap: 10, margin: "10px 0", color: "var(--text-dim)", fontSize: 11.5 }}>
+      {line}
+      <span style={{ whiteSpace: "nowrap" }}>{t("messageView.usageResetContinued")}</span>
+      {line}
+    </div>
+  );
+}
+
 function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork, forking, forkDisabled, onEdit, editing, editDisabled }: {
   message: UserMessage;
   cwd?: string;
   onOpenFile?: (filePath: string) => void;
   sessionId?: string;
   entryId?: string;
-  onFork?: (entryId: string, editPrompt: boolean) => void;
+  onFork?: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
   onEdit?: (entryId: string, content: string) => Promise<boolean>;
@@ -384,11 +409,17 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
     typeof message.content === "string"
       ? []
       : message.content.filter((b): b is ImageContent => b.type === "image");
+  // Hoisted so bubble images can re-trigger it on load: image loading grows
+  // the bubble's scrollHeight without resizing the capped box, so the
+  // ResizeObserver below never fires for late-loading images.
+  const updateOverflow = useCallback(() => {
+    const element = bodyRef.current;
+    if (element) setHasOverflow(isMessageOverflowing(element));
+  }, []);
   useLayoutEffect(() => {
     const element = bodyRef.current;
     if (!element) return;
     const observedElement = element;
-    const updateOverflow = () => setHasOverflow(isMessageOverflowing(observedElement));
     updateOverflow();
     observedElement.addEventListener("scroll", updateOverflow, { passive: true });
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateOverflow) : null;
@@ -397,7 +428,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
       observedElement.removeEventListener("scroll", updateOverflow);
       observer?.disconnect();
     };
-  }, [content, imageBlocks.length]);
+  }, [content, imageBlocks.length, updateOverflow]);
 
   const time = formatTime(message.timestamp, locale);
   const canFork = !!entryId && !!onFork;
@@ -430,7 +461,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
             lineHeight: "var(--chat-line-height)",
             color: "var(--text)",
             wordBreak: "break-word",
-            maxHeight: expanded ? "none" : USER_BUBBLE_MAX_HEIGHT,
+            maxHeight: expanded ? "none" : imageBlocks.length > 0 ? USER_BUBBLE_MAX_HEIGHT : USER_BUBBLE_COLLAPSED_HEIGHT,
             overflowY: "auto",
           }}
         >
@@ -445,6 +476,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
                     key={i}
                     src={src}
                     alt=""
+                    onLoad={updateOverflow}
                     style={{ maxWidth: 240, maxHeight: 240, borderRadius: 6, objectFit: "contain", display: "block", border: "1px solid color-mix(in srgb, var(--accent) 18%, transparent)" }}
                   />
                 );
@@ -671,6 +703,7 @@ function AssistantMessageView({
   entryId,
   forkEntryId,
   forkEditsPrompt = false,
+  forkClonesSession = false,
   onFork,
   forking,
   forkDisabled,
@@ -693,7 +726,8 @@ function AssistantMessageView({
   /** User entry omp's `branch` command accepts for this reply (see lib/chat-fork.ts). */
   forkEntryId?: string;
   forkEditsPrompt?: boolean;
-  onFork?: (entryId: string, editPrompt: boolean) => void;
+  forkClonesSession?: boolean;
+  onFork?: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
   toolCallsDefaultCollapsed: boolean;
@@ -943,7 +977,7 @@ function AssistantMessageView({
                 </button>
               </Tooltip>
             )}
-            {canFork && <ForkSessionButton entryId={forkEntryId!} editPrompt={forkEditsPrompt} onFork={onFork!} forking={forking} forkDisabled={forkDisabled} />}
+            {canFork && <ForkSessionButton entryId={forkEntryId!} editPrompt={forkEditsPrompt} clone={forkClonesSession} onFork={onFork!} forking={forking} forkDisabled={forkDisabled} />}
           </div>
           {time && <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto" }}>{time}</span>}
         </div>
@@ -1233,10 +1267,18 @@ const ToolCallBlock = memo(function ToolCallBlock({
   // `history://`, `proc://`, `local://`, ... are resolved by omp, not files the viewer can open.
   const hasUrlScheme = rawFilePath !== null && /^[a-z][a-z0-9+.-]*:\/\//i.test(rawFilePath);
   const webUrl = hasUrlScheme && /^https?:\/\//i.test(rawFilePath) ? readTargetWebUrl(rawFilePath) : null;
-  // Strip only a trailing :<line> suffix. Splitting on the first ":" broke
-  // every Windows absolute path (C:\... -> "C") and POSIX filenames
-  // containing a colon; a drive-letter colon is never a line suffix.
-  const cleanFilePath = rawFilePath && !hasUrlScheme ? rawFilePath.replace(/:\d+$/, "") : null;
+  // Strip only a trailing :<line>, :<line>:<col> or :<start>-<end> suffix —
+  // and only for read rows. A read path can carry a line range
+  // (`file.rs:290-300`); a write/edit path is the literal file the tool
+  // wrote, so a colon filename such as `/tmp/report:2024-01` must reach
+  // onOpenFile unchanged. Splitting on the first ":" broke every Windows
+  // absolute path (C:\... -> "C") and POSIX filenames containing a colon; a
+  // drive-letter colon is never a line suffix. A range suffix used to reach
+  // this point verbatim and open a "Not found" file tab named
+  // `file.rs:290-300` (#584).
+  const cleanFilePath = rawFilePath && !hasUrlScheme
+    ? (semantic.action === "Read" ? stripLineSuffix(rawFilePath) : rawFilePath)
+    : null;
 
   return (
     <div className="activity-row" data-activity-operation="true">

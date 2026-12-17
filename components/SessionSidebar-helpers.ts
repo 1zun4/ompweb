@@ -2,6 +2,7 @@ import { isLinkUp, type HostStatus } from "@/lib/hosts/host";
 import type { SessionInfo } from "@/lib/types";
 import { LOCAL_HOST_ID, type ProjectSortMode } from "@/lib/project-ordering";
 import { comparableProjectPath } from "@/lib/comparable-path";
+import type { WorktreeCleanup } from "@/lib/workspace-types";
 interface WorktreeEntry {
   path: string;
   branch: string | null;
@@ -34,6 +35,7 @@ interface WorktreeContext {
   create(branch: string): Promise<void>;
   /** Resolves "dirty" when the worktree has uncommitted changes and force was false; rejects with a user-facing Error otherwise. */
   remove(path: string, force: boolean): Promise<"removed" | "dirty">;
+  clean(paths: string[] | null): Promise<WorktreeCleanup>;
 }
 /** Normalize a repository/project path for use as a Git-state map key. The
  *  same physical repo may be reached via different path spellings (forward /
@@ -125,6 +127,26 @@ function saveProjectSortMode(mode: ProjectSortMode): void {
   try {
     if (mode === "none") window.localStorage.removeItem(PROJECT_SORT_STORAGE_KEY);
     else window.localStorage.setItem(PROJECT_SORT_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage quota / privacy-mode errors
+  }
+}
+const PINNED_SESSIONS_COLLAPSED_STORAGE_KEY = "omp-web:pinned-sessions-collapsed";
+
+function loadPinnedSessionsCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(PINNED_SESSIONS_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function savePinnedSessionsCollapsed(collapsed: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (collapsed) window.localStorage.setItem(PINNED_SESSIONS_COLLAPSED_STORAGE_KEY, "1");
+    else window.localStorage.removeItem(PINNED_SESSIONS_COLLAPSED_STORAGE_KEY);
   } catch {
     // ignore storage quota / privacy-mode errors
   }
@@ -256,11 +278,13 @@ export {
   hostsCameOnline,
   livePlace,
   loadExpandedProjects,
+  loadPinnedSessionsCollapsed,
   loadProjectSortMode,
   loadUnreadSessionIds,
   normalizeProjectKey,
   projectLabel,
   saveExpandedProjects,
+  savePinnedSessionsCollapsed,
   saveProjectSortMode,
   saveUnreadSessionIds,
   type LivePlace,

@@ -5,6 +5,7 @@ import { Eye, EyeOff } from "lucide-react";
 import type { HtmlFormData } from "@/lib/pi-types";
 import type { AgentConfirmPayload, UiApprovalAnswer, UiDialogRequest, UiDialogValue } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
+import { isImeConfirmEnter } from "@/lib/ime-enter";
 import { useModalDialog } from "@/hooks/useModalDialog";
 import { matchMobileViewport } from "@/hooks/useIsMobile";
 import { SessionLink } from "./SessionLink";
@@ -452,10 +453,7 @@ function ServerConfirmBody({ payload }: { payload: AgentConfirmPayload }) {
     <div style={{ display: "grid", gap: 8, color: "var(--text-muted)", fontSize: 13, lineHeight: 1.5 }}>
       {row("From", <><SessionLink session={payload.from} newTab /> · {payload.from.hostLabel}</>)}
       {payload.kind === "send_to_session" ? (
-        <>
-          {row("To", payload.to ? <><SessionLink session={payload.to} newTab /> · {payload.to.hostLabel}</> : "Unknown session")}
-          {row("Delivery", payload.delivery === "followUp" ? "Follow-up" : payload.delivery === "prompt" ? "New turn" : "Steer")}
-        </>
+        row("To", payload.to ? <><SessionLink session={payload.to} newTab /> · {payload.to.hostLabel}</> : "Unknown session")
       ) : (
         <>
           {row("Host", payload.host.label)}
@@ -770,7 +768,7 @@ export function ExtensionDialog({
                   placeholder={placeholder ?? undefined}
                   onChange={(e) => setValue(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") submitValue();
+                    if (e.key === "Enter" && !isImeConfirmEnter(e)) submitValue();
                   }}
                   className="extension-field"
                   style={{ width: "100%", paddingRight: isSensitive ? 36 : undefined }}

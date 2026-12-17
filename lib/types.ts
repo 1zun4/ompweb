@@ -27,6 +27,8 @@ export interface SessionEntryBase {
   id: string;
   parentId: string | null;
   timestamp: string;
+  /** Active conversation leaf preserved by an out-of-band entry (omp). */
+  activeLeafId?: string | null;
   /** Client intent metadata stored on native message/custom-message entries, never sent to the model. */
   clientMessageId?: string;
 }
@@ -239,7 +241,6 @@ export type AgentConfirmPayload =
       kind: "send_to_session";
       from: SessionOriginRef;
       to: SessionOriginRef | null;
-      delivery: "prompt" | "steer" | "followUp";
       message: string;
     }
   | {
@@ -315,6 +316,8 @@ export interface ModelChangeEntry extends SessionEntryBase {
   model?: string;
   /** Model role ("default", "smol", ...); undefined means "default". */
   role?: string;
+  /** True on a retry-fallback hop, false when the primary model returns. */
+  resolvedModelIsFallback?: boolean;
   /** Legacy pi format kept for pre-migration files. */
   provider?: string;
   modelId?: string;
@@ -469,6 +472,7 @@ export interface SessionInfo {
   /** Registered logical identity; physical owner/cwd/projectRoot remain unchanged. */
   poolId?: string;
   projectId?: string;
+  scheduledPrompt?: { dueAt: number; usageReset: boolean };
 }
 
 /** Metadata for a gzip-compressed session in OMP's archive tree. */
@@ -530,6 +534,9 @@ export interface SessionContext {
   messages: AgentMessage[];
   entryIds: string[]; // parallel to messages — the session entry id for each message
   thinkingLevel: string;
+  /** Unlike the compatibility field above, absent when no effective level was recorded. */
+  observedThinkingLevel?: string;
+  configuredThinkingLevel?: string;
   model: { provider: string; modelId: string } | null;
   /** Latest persisted todo snapshot on the selected session branch. */
   todoPhases: TodoPhase[];
