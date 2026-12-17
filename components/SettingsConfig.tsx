@@ -10,8 +10,10 @@ import { COMPACTION_METHODS, DEFAULT_COMPACTION_METHOD_ORDER, type CompactionMet
 import { formatAgentEnvText, parseAgentEnvText, type AgentEnvErrorLabels } from "@/lib/omp/agent-env-policy";
 import { isRecord } from "@/lib/type-guards";
 import { Alert } from "@/components/ui/field";
+import { ThemedSelect } from "@/components/ui/primitives";
 import { toast } from "@/components/ui/toast";
 import { useI18n } from "@/lib/i18n";
+import { isAgentToolChainDepth, MAX_AGENT_TOOL_CHAIN_DEPTH, MIN_AGENT_TOOL_CHAIN_DEPTH } from "@/lib/agent-tool-limits";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { SettingsTabs, type SettingsTab, SETTINGS_CATEGORIES, getNormalizedActive } from "./SettingsTabs";
 import { copyText } from "@/lib/clipboard";
@@ -34,6 +36,7 @@ import {
 } from "@/lib/notification-client";
 import { BROWSER_TRANSPORTS, type BrowserTransport } from "@/lib/event-stream-protocol";
 import { setConnectionDiagnosticsEnabled, useConnectionDiagnosticsEnabled } from "@/lib/connection-diagnostics-prefs";
+import type { GithubActionsOperation, GithubActionsPermission, GithubActionsPermissions } from "@/lib/web-settings";
 const SettingsTabLoading = () => {
   const { t } = useI18n();
   return <div role="status" style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--text-muted)", fontSize: "var(--text-sm)" }}>{t("settingsConfig.loadingSettings")}</div>;
@@ -77,12 +80,12 @@ type NativeSettings = {
   autolearn?: { enabled?: boolean; autoContinue?: boolean; minToolCalls?: number };
   mnemopi?: { scoping?: "global" | "per-project" | "per-project-tagged"; autoRecall?: boolean; autoRetain?: boolean; noEmbeddings?: boolean };
   mcp?: { enableProjectConfig?: boolean; renderMarkdownResults?: boolean; notifications?: boolean; notificationDebounceMs?: number };
-  retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean };
+  retry?: { enabled?: boolean; maxRetries?: number; modelFallback?: boolean; continueAfterUsageReset?: boolean };
 };
 
 const nativeSelectStyle = {
   minHeight: "var(--control-height)",
-  padding: "4px 28px 4px var(--control-padding-inline)",
+  padding: "4px var(--control-padding-inline)",
   border: "1px solid var(--border)",
   borderRadius: "var(--radius-control)",
   background: "var(--bg)",
@@ -94,21 +97,6 @@ const nativeSelectStyle = {
   whiteSpace: "nowrap",
   fontFamily: "inherit",
   cursor: "pointer",
-  appearance: "none" as const,
-  WebkitAppearance: "none" as const,
-  MozAppearance: "none" as const,
-  backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23888888' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E")`,
-  backgroundRepeat: "no-repeat" as const,
-  backgroundPosition: "right 8px center" as const,
-  outline: "none",
-  colorScheme: "dark light",
-} as const;
-
-const nativeOptionStyle = {
-  background: "var(--bg-panel)",
-  color: "var(--text)",
-  fontFamily: "inherit",
-  fontSize: 12,
 } as const;
 
 const chipStyle = {
@@ -180,6 +168,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "bash-override", tab: "safety", sectionKey: "settingsConfig.toolSafetyApprovals", labelKey: "settingsConfig.bashOverride", descKey: "settingsConfig.bashOverrideDesc", fallbackSection: "Tool Safety & Approvals", fallbackLabel: "Bash Override", fallbackDesc: "Override default approval policy specifically for terminal commands.", scope: "Native OMP" },
   { id: "extension-tool-requests", tab: "safety", sectionKey: "settingsConfig.toolSafetyApprovals", labelKey: "settingsConfig.extensionToolRequests", descKey: "settingsConfig.extensionToolRequestsDesc", fallbackSection: "Tool Safety & Approvals", fallbackLabel: "Extension Tool Requests", fallbackDesc: "Automatically approve extension tool authorization requests.", scope: "Native OMP" },
   // AI Model Defaults
+  { id: "default-model", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.defaultModel", descKey: "settingsConfig.defaultModelDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Default AI Model", fallbackDesc: "Choose the default model in OMP model roles.", scope: "Native OMP" },
   { id: "reasoning", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.reasoning", descKey: "settingsConfig.reasoningDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Reasoning", fallbackDesc: "Default effort level for thinking-capable models.", scope: "Native OMP" },
   { id: "auto-thinking-source", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.autoThinkingSource", descKey: "settingsConfig.autoThinkingSourceDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Auto Thinking Source", fallbackDesc: "Choose prompt classification or the publisher default with omp fallback.", scope: "Native OMP" },
   { id: "verbosity", tab: "models", sectionKey: "settingsConfig.modelDefaults", labelKey: "settingsConfig.verbosity", descKey: "settingsConfig.verbosityDesc", fallbackSection: "AI Model Defaults", fallbackLabel: "Verbosity", fallbackDesc: "Response detail level for supporting providers.", scope: "Native OMP" },
@@ -191,6 +180,8 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "continue-after-compaction", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.continueAfterCompaction", descKey: "settingsConfig.continueAfterCompactionDesc", fallbackSection: "Context Compaction", fallbackLabel: "Continue After Compaction", fallbackDesc: "Resume task execution after compaction completes.", scope: "Native OMP" },
   { id: "compaction-method-order", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactionMethodOrder", descKey: "settingsConfig.compactionMethodOrderDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compaction Method Order", fallbackDesc: "Preferred fallback order for automatic context maintenance; unavailable or failed methods advance to the next choice.", scope: "Native OMP" },
   { id: "compact-mid-turn", tab: "intelligence", sectionKey: "settingsConfig.contextCompaction", labelKey: "settingsConfig.compactMidTurn", descKey: "settingsConfig.compactMidTurnDesc", fallbackSection: "Context Compaction", fallbackLabel: "Compact Mid-Turn", fallbackDesc: "Check context limits between tool execution steps.", scope: "Native OMP" },
+  // Advisor
+  { id: "advisor-enabled", tab: "intelligence", sectionKey: "settingsConfig.advisor", labelKey: "settingsConfig.advisorEnabled", descKey: "settingsConfig.advisorEnabledDesc", fallbackSection: "Advisor", fallbackLabel: "Enable Advisor", fallbackDesc: "New sessions start with Advisor on. The advisor reviews the work independently without changing code.", scope: "Native OMP" },
   // Memory & Auto-Learn
   { id: "memory-backend", tab: "intelligence", sectionKey: "settingsConfig.memoryAutoLearn", labelKey: "settingsConfig.memoryBackend", descKey: "settingsConfig.memoryBackendDesc", fallbackSection: "Memory & Auto-Learn", fallbackLabel: "Memory Backend", fallbackDesc: "Where durable knowledge is stored across sessions.", scope: "Native OMP" },
   { id: "enable-auto-learn", tab: "intelligence", sectionKey: "settingsConfig.memoryAutoLearn", labelKey: "settingsConfig.enableAutoLearn", descKey: "settingsConfig.enableAutoLearnDesc", fallbackSection: "Memory & Auto-Learn", fallbackLabel: "Enable Auto-Learn", fallbackDesc: "Capture reusable lessons after completed runs.", scope: "Native OMP" },
@@ -202,6 +193,7 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "automatic-retry", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.retryToggle", descKey: "settingsConfig.retryToggleDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Automatic Retry", fallbackDesc: "Retry failed turns automatically.", scope: "Native OMP" },
   { id: "max-attempts", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.maxAttempts", descKey: "settingsConfig.maxAttemptsDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Max Attempts", fallbackDesc: "Retry limit before giving up.", scope: "Native OMP" },
   { id: "model-fallback", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.modelFallback", descKey: "settingsConfig.modelFallbackDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Model Fallback", fallbackDesc: "Fall back to alternative model when retries exhaust.", scope: "Native OMP" },
+  { id: "continue-after-usage-reset", tab: "intelligence", sectionKey: "settingsConfig.automaticRetry", labelKey: "settingsConfig.continueAfterUsageReset", descKey: "settingsConfig.continueAfterUsageResetDesc", fallbackSection: "Automatic Retry", fallbackLabel: "Continue automatically when a usage limit resets", fallbackDesc: "When a turn stops on a usage limit, send a continuation message once the limit resets.", scope: "Native OMP" },
   // Agents
   { id: "agent-roster", tab: "agents", sectionKey: "settingsConfig.agentsTitle", labelKey: "settingsTabs.agents.label", descKey: "settingsTabs.agents.description", fallbackSection: "Agents", fallbackLabel: "Agent roster", fallbackDesc: "Browse enabled agents filtered by name and source.", scope: "Native OMP" },
   { id: "agent-model", tab: "agents", sectionKey: "settingsConfig.agentsTitle", labelKey: "agentsConfig.modelRoles", descKey: "modelsConfig.modelRolesDesc", fallbackSection: "Agents", fallbackLabel: "Agent model", fallbackDesc: "Model mapping and reasoning effort per agent role.", scope: "Native OMP" },
@@ -217,7 +209,13 @@ const SETTING_INDEX: SettingIndexEntry[] = [
   { id: "model-breakdown", tab: "usage", sectionKey: "settingsTabs.usage.label", labelKey: "usageConfig.breakdown", descKey: "usageConfig.model", fallbackSection: "Usage", fallbackLabel: "Model Breakdown", fallbackDesc: "Historical token usage and cost per model, day, and project", scope: "UI" },
   // Windows Background Service & System Tray
   { id: "auto-resume-sessions", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.autoResumeSessions", descKey: "settingsConfig.autoResumeSessionsDesc", fallbackSection: "System", fallbackLabel: "Resume running sessions after a restart", fallbackDesc: "When omp-web restarts while agents are working, restart those sessions and tell each agent: \"Session interrupted and resumed. Continue as you would have done without the interruption.\" Work in progress at the moment of the restart, such as a running command, is lost." },
-  { id: "agent-tools-cross-session", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentTools", descKey: "settingsConfig.agentToolsDesc", fallbackSection: "System", fallbackLabel: "Agent tools (cross-session)", fallbackDesc: "Allow agents to call list_sessions, new_session and send_to_session to reach other omp-web sessions, even with no browser tab open. Delivered messages are prefixed with the sending session's ID." },
+  { id: "agent-tools-cross-session", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentTools", descKey: "settingsConfig.agentToolsDesc", fallbackSection: "System", fallbackLabel: "Agent tools (cross-session)", fallbackDesc: "Allow cross-session tools and GitHub tools for watching and reading issues and pull requests, writing comments and threads, and managing Actions workflow runs. Requires the GitHub CLI (gh) installed and logged in on this server." },
+  { id: "agent-tool-chain-depth", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentToolChainDepth", descKey: "settingsConfig.agentToolChainDepthDesc", fallbackSection: "System", fallbackLabel: "Agent-to-agent chain limit", fallbackDesc: "How many times sessions may pass a message on to each other with new_session or send_to_session before the chain is stopped as a loop. A message you send to a session starts its count again. 0 turns the limit off; the rate limit of 20 calls a minute per session still applies." },
+  { id: "agent-messages-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentMessagesUnasked", descKey: "settingsConfig.agentMessagesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent messages from other hosts without asking", fallbackDesc: "Let sessions on another host send messages with send_to_session to sessions on this machine, or on a host that does not allow agent starts, without a confirmation each time. Off: each such message asks in the sending session first." },
+  { id: "github-writes-unasked", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubWritesUnasked", descKey: "settingsConfig.githubWritesUnaskedDesc", fallbackSection: "System", fallbackLabel: "Allow agent GitHub writes without asking", fallbackDesc: "Let agents post comments, reply in review threads and resolve threads through this server's gh login without a confirmation each time. Off: each of those comment and thread writes asks in the session first." },
+  { id: "github-actions-dispatch", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsDispatch", descKey: "settingsConfig.githubActionsDispatchDesc", fallbackSection: "System", fallbackLabel: "Dispatch workflows", fallbackDesc: "Choose whether agents may start GitHub Actions workflows." },
+  { id: "github-actions-cancel", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsCancel", descKey: "settingsConfig.githubActionsCancelDesc", fallbackSection: "System", fallbackLabel: "Cancel workflow runs", fallbackDesc: "Choose whether agents may cancel running GitHub Actions workflows." },
+  { id: "github-actions-rerun", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.githubActionsRerun", descKey: "settingsConfig.githubActionsRerunDesc", fallbackSection: "System", fallbackLabel: "Rerun workflow runs", fallbackDesc: "Choose whether agents may rerun GitHub Actions workflow runs." },
   { id: "upload-retention", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.uploadRetention", descKey: "settingsConfig.uploadRetentionDesc", fallbackSection: "System", fallbackLabel: "Delete sent uploads after", fallbackDesc: "Files attached As file are deleted from each session's local://uploads folder on every host, archived sessions included, once they are this old. Never keeps them for ever." },
   { id: "agent-env", tab: "system", sectionKey: "settingsConfig.systemUpdates", labelKey: "settingsConfig.agentEnv", descKey: "settingsConfig.agentEnvDesc", fallbackSection: "System", fallbackLabel: "Agent environment variables", fallbackDesc: "Extra environment variables passed to the omp process, one KEY=VALUE per line. Applied to sessions started after saving.", scope: "UI" },
   { id: "windows-service-autostart", tab: "system", sectionKey: "settingsConfig.windowsServiceTitle", labelKey: "settingsConfig.windowsServiceAutostart", descKey: "settingsConfig.windowsServiceAutostartDesc", fallbackSection: "Windows Background Service & System Tray", fallbackLabel: "Start with Windows", fallbackDesc: "Launch background service quietly in system tray when logging into Windows.", scope: "UI" },
@@ -289,6 +287,10 @@ function SearchResultsList({ results, query, onSelect }: { results: SearchResult
 function AutoResumeSessionsSetting() {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // While a save is in flight the toggle is disabled, like the notification
+  // toggles below: two overlapping PUTs can resolve out of order and leave
+  // the UI showing the opposite of the server value.
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/api/web-settings")
@@ -298,8 +300,10 @@ function AutoResumeSessionsSetting() {
     return () => { alive = false; };
   }, []);
   const change = async (next: boolean) => {
+    if (saving) return;
     const previous = enabled;
     setEnabled(next);
+    setSaving(true);
     try {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
@@ -310,11 +314,13 @@ function AutoResumeSessionsSetting() {
     } catch (error) {
       setEnabled(previous);
       toast.error(t("settingsConfig.autoResumeSessionsSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <NativeSetting searchId="auto-resume-sessions" label={t("settingsConfig.autoResumeSessions")} description={t("settingsConfig.autoResumeSessionsDesc")}>
-      <ToggleSwitch checked={enabled === true} disabled={enabled === null} onChange={(next) => void change(next)} />
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
     </NativeSetting>
   );
 }
@@ -324,6 +330,13 @@ function AutoResumeSessionsSetting() {
 function AgentToolsSetting() {
   const { t } = useI18n();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  // While a save is in flight the toggle is disabled, like the notification
+  // toggles below: two overlapping PUTs can resolve out of order and leave
+  // the UI showing the opposite of the server value. This one is a security
+  // boundary — a user who believes they turned cross-session agent tools off
+  // while the server left them on has silently granted agents those tools —
+  // so a second click must wait for the first save to settle.
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     let alive = true;
     fetch("/api/web-settings")
@@ -333,8 +346,10 @@ function AgentToolsSetting() {
     return () => { alive = false; };
   }, []);
   const change = async (next: boolean) => {
+    if (saving) return;
     const previous = enabled;
     setEnabled(next);
+    setSaving(true);
     try {
       const res = await fetch("/api/web-settings", {
         method: "PUT",
@@ -345,11 +360,226 @@ function AgentToolsSetting() {
     } catch (error) {
       setEnabled(previous);
       toast.error(t("settingsConfig.agentToolsSaveFailed"), error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   return (
     <NativeSetting searchId="agent-tools-cross-session" label={t("settingsConfig.agentTools")} description={t("settingsConfig.agentToolsDesc")}>
-      <ToggleSwitch checked={enabled === true} disabled={enabled === null} onChange={(next) => void change(next)} />
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
+    </NativeSetting>
+  );
+}
+
+function UnaskedSetting({ name, searchId }: { name: "agentMessagesUnasked" | "githubWritesUnasked"; searchId: string }) {
+  const { t } = useI18n();
+  // null until loaded, and after a failed load: showing "off" there could hide writes the server allows.
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  // Blocks a second change until the save and any uncertain-result reload finish.
+  const [saving, setSaving] = useState(false);
+  const load = useCallback(async (): Promise<boolean | null> => {
+    try {
+      const res = await fetch("/api/web-settings");
+      if (!res.ok) return null;
+      const value = ((await res.json()) as Partial<Record<typeof name, unknown>>)[name];
+      return typeof value === "boolean" ? value : null;
+    } catch {
+      return null;
+    }
+  }, [name]);
+  useEffect(() => {
+    let alive = true;
+    void load().then((value) => { if (alive) setEnabled(value); });
+    return () => { alive = false; };
+  }, [load]);
+  const change = async (next: boolean) => {
+    setEnabled(next);
+    setSaving(true);
+    try {
+      const res = await fetch("/api/web-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ [name]: next }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    } catch (error) {
+      setEnabled(null);
+      toast.error(t(`settingsConfig.${name}SaveFailed`), error instanceof Error ? error.message : String(error));
+      setEnabled(await load());
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <NativeSetting searchId={searchId} label={t(`settingsConfig.${name}`)} description={t(`settingsConfig.${name}Desc`)}>
+      <ToggleSwitch checked={enabled === true} disabled={enabled === null || saving} onChange={(next) => void change(next)} />
+    </NativeSetting>
+  );
+}
+
+const GITHUB_ACTIONS_OPERATIONS: readonly GithubActionsOperation[] = ["dispatch", "cancel", "rerun"];
+
+function GithubActionsPermissionsSetting() {
+  const { t } = useI18n();
+  const [permissions, setPermissions] = useState<GithubActionsPermissions | null>(null);
+  const [saving, setSaving] = useState(false);
+  const load = useCallback(async (response?: Response): Promise<GithubActionsPermissions | null> => {
+    try {
+      const res = response ?? await fetch("/api/web-settings");
+      if (!res.ok) return null;
+      const data: { githubActionsPermissions?: unknown } = await res.json();
+      if (!isRecord(data.githubActionsPermissions)) return null;
+      const values = data.githubActionsPermissions;
+      if (!GITHUB_ACTIONS_OPERATIONS.every((operation) => values[operation] === "deny" || values[operation] === "ask" || values[operation] === "allow")) return null;
+      return {
+        dispatch: values.dispatch as GithubActionsPermission,
+        cancel: values.cancel as GithubActionsPermission,
+        rerun: values.rerun as GithubActionsPermission,
+      };
+    } catch {
+      return null;
+    }
+  }, []);
+  useEffect(() => {
+    let alive = true;
+    void load().then((value) => { if (alive) setPermissions(value); });
+    return () => { alive = false; };
+  }, [load]);
+  const change = async (operation: GithubActionsOperation, next: GithubActionsPermission) => {
+    if (!permissions) return;
+    setPermissions({ ...permissions, [operation]: next });
+    setSaving(true);
+    try {
+      const res = await fetch("/api/web-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubActionsPermissions: { [operation]: next } }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const saved = await load(res);
+      if (!saved) throw new Error("Invalid GitHub Actions permissions response");
+      setPermissions(saved);
+    } catch (error) {
+      setPermissions(null);
+      toast.error(t("settingsConfig.githubActionsSaveFailed"), error instanceof Error ? error.message : String(error));
+      setPermissions(await load());
+    } finally {
+      setSaving(false);
+    }
+  };
+  const options = [
+    { value: "deny", label: t("settingsConfig.githubActionsPermissionDeny") },
+    { value: "ask", label: t("settingsConfig.githubActionsPermissionAsk") },
+    { value: "allow", label: t("settingsConfig.githubActionsPermissionAllow") },
+  ];
+  const rows: Array<{ operation: GithubActionsOperation; label: string; description: string }> = [
+    { operation: "dispatch", label: t("settingsConfig.githubActionsDispatch"), description: t("settingsConfig.githubActionsDispatchDesc") },
+    { operation: "cancel", label: t("settingsConfig.githubActionsCancel"), description: t("settingsConfig.githubActionsCancelDesc") },
+    { operation: "rerun", label: t("settingsConfig.githubActionsRerun"), description: t("settingsConfig.githubActionsRerunDesc") },
+  ];
+  return rows.map(({ operation, label, description }) => (
+    <NativeSetting key={operation} searchId={`github-actions-${operation}`} label={label} description={description}>
+      <ThemedSelect
+        style={nativeSelectStyle}
+        value={permissions?.[operation] ?? "ask"}
+        disabled={permissions === null || saving}
+        options={options}
+        onChange={(next) => void change(operation, next as GithubActionsPermission)}
+      />
+    </NativeSetting>
+  ));
+}
+
+/** Server-side omp-web setting (lib/web-settings.ts agentToolChainDepth): the cross-session loop cap (#591), 0 for none. */
+function AgentToolChainDepthSetting() {
+  const { t } = useI18n();
+  // The saved value; undefined until loaded.
+  const [saved, setSaved] = useState<number | undefined>(undefined);
+  // What the field shows while it is being edited; saved on blur or Enter.
+  const [draft, setDraft] = useState("");
+  // Blocks a second change until the save lands: two PUTs in flight could finish out of order.
+  const [saving, setSaving] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  // The server's value, or undefined (the field stays disabled) when it cannot be read.
+  const load = async (): Promise<number | undefined> => {
+    try {
+      const res = await fetch("/api/web-settings");
+      const data = res.ok ? (await res.json()) as { agentToolChainDepth?: number } : null;
+      return typeof data?.agentToolChainDepth === "number" ? data.agentToolChainDepth : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const show = (value: number | undefined) => {
+    if (!mounted.current) return;
+    setSaved(value);
+    setDraft(value === undefined ? "" : String(value));
+  };
+  useEffect(() => {
+    void load().then((value) => { if (value !== undefined) show(value); });
+  }, []);
+  const commit = async () => {
+    if (saved === undefined || saving) return;
+    const next = draft.trim() === "" ? Number.NaN : Number(draft);
+    // An out-of-range or fractional entry goes back to the saved value rather than reaching the server.
+    if (!isAgentToolChainDepth(next)) {
+      setDraft(String(saved));
+      return;
+    }
+    if (next === saved) {
+      setDraft(String(saved));
+      return;
+    }
+    setSaving(true);
+    try {
+      const res = await fetch("/api/web-settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentToolChainDepth: next }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setSaved(next);
+      setDraft(String(next));
+    } catch (error) {
+      toast.error(t("settingsConfig.agentToolChainDepthSaveFailed"), error instanceof Error ? error.message : String(error));
+      // The PUT may have been saved before its answer was lost: show what the server holds, not the old value.
+      show(await load());
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  };
+  return (
+    <NativeSetting searchId="agent-tool-chain-depth" label={t("settingsConfig.agentToolChainDepth")} description={t("settingsConfig.agentToolChainDepthDesc")}>
+      <input
+        type="number"
+        inputMode="numeric"
+        min={MIN_AGENT_TOOL_CHAIN_DEPTH}
+        max={MAX_AGENT_TOOL_CHAIN_DEPTH}
+        step={1}
+        aria-label={t("settingsConfig.agentToolChainDepth")}
+        value={draft}
+        disabled={saved === undefined || saving}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => void commit()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+          if (event.key === "Escape" && saved !== undefined) setDraft(String(saved));
+        }}
+        style={{
+          width: 80,
+          height: "var(--control-height)",
+          padding: "0 10px",
+          border: "1px solid var(--border)",
+          borderRadius: "var(--radius-control)",
+          background: "var(--bg)",
+          color: "var(--text)",
+          fontSize: "var(--text-sm)",
+        }}
+      />
     </NativeSetting>
   );
 }
@@ -393,18 +623,13 @@ function UploadRetentionSetting() {
   const choices = days === undefined || UPLOAD_RETENTION_CHOICES.includes(days) ? UPLOAD_RETENTION_CHOICES : [...UPLOAD_RETENTION_CHOICES, days];
   return (
     <NativeSetting searchId="upload-retention" label={t("settingsConfig.uploadRetention")} description={t("settingsConfig.uploadRetentionDesc")}>
-      <select
+      <ThemedSelect
         style={nativeSelectStyle}
         value={days === undefined ? "30" : String(days)}
         disabled={days === undefined || saving}
-        onChange={(event) => void change(event.target.value === "null" ? null : Number(event.target.value))}
-      >
-        {choices.map((choice) => (
-          <option key={String(choice)} value={String(choice)} style={nativeOptionStyle}>
-            {choice === null ? t("settingsConfig.uploadRetentionNever") : tn("settingsConfig.uploadRetentionDays", choice, { count: choice })}
-          </option>
-        ))}
-      </select>
+        onChange={(nextValue) => void change(nextValue === "null" ? null : Number(nextValue))}
+        options={choices.map((choice) => (({ value: String(choice), label: choice === null ? t("settingsConfig.uploadRetentionNever") : tn("settingsConfig.uploadRetentionDays", choice, { count: choice }) })))}
+      />
     </NativeSetting>
   );
 }
@@ -451,19 +676,16 @@ function BrowserTransportSetting() {
   };
   return (
     <NativeSetting searchId="browser-transport" label={t("settingsConfig.browserTransport")} description={t("settingsConfig.browserTransportDesc")} scope="UI">
-      <select
+      <ThemedSelect
         style={nativeSelectStyle}
         value={transport ?? "ws"}
         disabled={transport === null || saving}
-        onChange={(event) => {
-          const next = BROWSER_TRANSPORTS.find((mode) => mode === event.target.value);
+        onChange={(nextValue) => {
+          const next = BROWSER_TRANSPORTS.find((mode) => mode === nextValue);
           if (next) void change(next);
         }}
-      >
-        {BROWSER_TRANSPORTS.map((mode) => (
-          <option key={mode} value={mode} style={nativeOptionStyle}>{t(BROWSER_TRANSPORT_LABELS[mode])}</option>
-        ))}
-      </select>
+        options={BROWSER_TRANSPORTS.map((mode) => (({ value: mode, label: t(BROWSER_TRANSPORT_LABELS[mode]) })))}
+      />
     </NativeSetting>
   );
 }
@@ -699,15 +921,16 @@ function NotificationSettingsPanel() {
         </NativeSetting>
       ))}
       <NativeSetting searchId="notifications-when-active" scope="UI" disabled={!prefs.enabled} label={t("notifications.whenActive")} description={t("notifications.whenActiveDesc")}>
-        <select
+        <ThemedSelect
           style={nativeSelectStyle}
           value={prefs.whenActive}
           disabled={!prefs.enabled}
-          onChange={(event) => save({ whenActive: event.target.value === "system" ? "system" : "toast" })}
-        >
-          <option value="toast" style={nativeOptionStyle}>{t("notifications.whenActiveToast")}</option>
-          <option value="system" style={nativeOptionStyle}>{t("notifications.whenActiveSystem")}</option>
-        </select>
+          onChange={(nextValue) => save({ whenActive: nextValue === "system" ? "system" : "toast" })}
+          options={[
+            { value: "toast", label: t("notifications.whenActiveToast") },
+            { value: "system", label: t("notifications.whenActiveSystem") },
+          ]}
+        />
       </NativeSetting>
       <div>
         <button
@@ -927,6 +1150,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
   } = useSpeechSynthesis();
   const [searchQuery, setSearchQuery] = useState("");
   const [highlightId, setHighlightId] = useState<string | null>(null);
+  const openModelRolesRef = useRef(false);
   const [submitBehavior, setSubmitBehavior] = useState<SubmitDuringRunBehavior>(() => getSubmitDuringRunBehavior());
   const [wordCompletion, setWordCompletion] = useState<WordCompletionMode>(() => getWordCompletionMode());
   const connectionDiagnostics = useConnectionDiagnosticsEnabled();
@@ -1134,12 +1358,14 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
   }, [trimmedQuery, t, nativeSettings?.defaultThinkingLevel]);
 
   const openSearchResult = useCallback((result: SearchResult) => {
+    openModelRolesRef.current = false;
     startTransition(() => onSelectTab(result.tab));
     setHighlightId(result.kind === "setting" ? result.id : null);
     setSearchQuery("");
   }, [onSelectTab]);
 
   const handleSelectTab = useCallback((tab: SettingsTab) => {
+    openModelRolesRef.current = false;
     startTransition(() => onSelectTab(tab));
   }, [onSelectTab]);
 
@@ -1339,47 +1565,46 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     description={ttsSupported ? (t("settingsConfig.ttsVoiceDesc") || "Select the browser voice for text-to-speech reading.") : `${t("settingsConfig.ttsVoiceDesc") || "Select the browser voice for text-to-speech reading."} (${t("settingsConfig.ttsNotSupported") || "Not supported in this browser"})`}
                     scope="UI"
                   >
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={ttsVoiceURI || ""}
                       disabled={!ttsSupported || ttsVoices.length === 0}
-                      onChange={(e) => setTtsVoiceURI(e.target.value || null)}
-                    >
-                      <option value="">{t("settingsConfig.defaultVoice") || "Default system voice"}</option>
-                      {ttsVoices.map((v) => (
-                        <option key={v.voiceURI} value={v.voiceURI}>
-                          {v.name} ({v.lang})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(nextValue) => setTtsVoiceURI(nextValue || null)}
+                      options={[
+                        { value: "", label: t("settingsConfig.defaultVoice") || "Default system voice" },
+                        ...ttsVoices.map((v) => (({ value: v.voiceURI, label: <> {v.name} ({v.lang}) </> }))),
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="provider-usage" label={t("settingsConfig.providerUsage")} description={t("settingsConfig.providerUsageDesc")} scope="UI">
                     <ToggleSwitch checked={providerUsageVisible} onChange={onProviderUsageVisibleChange} />
                   </NativeSetting>
                   <NativeSetting searchId="chat-font-size" label={t("settingsConfig.chatFontSize")} description={t("settingsConfig.chatFontSizeDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={fontSize}
-                      onChange={(event) => setFontSize(event.target.value as FontSizePreference)}
-                    >
-                      <option value="sm" style={nativeOptionStyle}>{t("settingsConfig.fontSizeSmall")}</option>
-                      <option value="md" style={nativeOptionStyle}>{t("settingsConfig.fontSizeMedium")}</option>
-                      <option value="lg" style={nativeOptionStyle}>{t("settingsConfig.fontSizeLarge")}</option>
-                      <option value="xl" style={nativeOptionStyle}>{t("settingsConfig.fontSizeXLarge")}</option>
-                    </select>
+                      onChange={(nextValue) => setFontSize(nextValue as FontSizePreference)}
+                      options={[
+                        { value: "sm", label: t("settingsConfig.fontSizeSmall") },
+                        { value: "md", label: t("settingsConfig.fontSizeMedium") },
+                        { value: "lg", label: t("settingsConfig.fontSizeLarge") },
+                        { value: "xl", label: t("settingsConfig.fontSizeXLarge") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="recent-runs-limit" label={t("settingsConfig.recentRunsLimit")} description={t("settingsConfig.recentRunsLimitDesc")} scope="UI">
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <select
+                      <ThemedSelect
                         style={nativeSelectStyle}
                         value={recentRunsPreset}
-                        onChange={(e) => setRecentRunsPreset(e.target.value as RecentRunsLimitPreset)}
-                      >
-                        <option value="10" style={nativeOptionStyle}>{t("settingsConfig.recentRunsOption10")}</option>
-                        <option value="15" style={nativeOptionStyle}>{t("settingsConfig.recentRunsOption15")}</option>
-                        <option value="20" style={nativeOptionStyle}>{t("settingsConfig.recentRunsOption20")}</option>
-                        <option value="custom" style={nativeOptionStyle}>{t("settingsConfig.recentRunsOptionCustom")}</option>
-                      </select>
+                        onChange={(nextValue) => setRecentRunsPreset(nextValue as RecentRunsLimitPreset)}
+                        options={[
+                          { value: "10", label: t("settingsConfig.recentRunsOption10") },
+                          { value: "15", label: t("settingsConfig.recentRunsOption15") },
+                          { value: "20", label: t("settingsConfig.recentRunsOption20") },
+                          { value: "custom", label: t("settingsConfig.recentRunsOptionCustom") },
+                        ]}
+                      />
                       {recentRunsPreset === "custom" && (
                         <input
                           type="number"
@@ -1403,56 +1628,60 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     </div>
                   </NativeSetting>
                   <NativeSetting searchId="ui-scale" label={t("settingsConfig.uiScale")} description={t("settingsConfig.uiScaleDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={uiScale}
-                      onChange={(event) => setUiScale(event.target.value as UiScalePreference)}
-                    >
-                      <option value="compact" style={nativeOptionStyle}>{t("settingsConfig.uiScaleCompact")}</option>
-                      <option value="standard" style={nativeOptionStyle}>{t("settingsConfig.uiScaleStandard")}</option>
-                      <option value="comfortable" style={nativeOptionStyle}>{t("settingsConfig.uiScaleComfortable")}</option>
-                      <option value="large" style={nativeOptionStyle}>{t("settingsConfig.uiScaleLarge")}</option>
-                    </select>
+                      onChange={(nextValue) => setUiScale(nextValue as UiScalePreference)}
+                      options={[
+                        { value: "compact", label: t("settingsConfig.uiScaleCompact") },
+                        { value: "standard", label: t("settingsConfig.uiScaleStandard") },
+                        { value: "comfortable", label: t("settingsConfig.uiScaleComfortable") },
+                        { value: "large", label: t("settingsConfig.uiScaleLarge") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="touch-targets" label={t("settingsConfig.touchTargets")} description={t("settingsConfig.touchTargetsDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={touchTargets}
-                      onChange={(event) => setTouchTargets(event.target.value as TouchTargetsPreference)}
-                    >
-                      <option value="auto" style={nativeOptionStyle}>{t("settingsConfig.touchTargetsAuto")}</option>
-                      <option value="compact" style={nativeOptionStyle}>{t("settingsConfig.touchTargetsCompact")}</option>
-                      <option value="accessible" style={nativeOptionStyle}>{t("settingsConfig.touchTargetsAccessible")}</option>
-                    </select>
+                      onChange={(nextValue) => setTouchTargets(nextValue as TouchTargetsPreference)}
+                      options={[
+                        { value: "auto", label: t("settingsConfig.touchTargetsAuto") },
+                        { value: "compact", label: t("settingsConfig.touchTargetsCompact") },
+                        { value: "accessible", label: t("settingsConfig.touchTargetsAccessible") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="message-during-active-run" label={t("settingsConfig.messageDuringActiveRun")} description={t("settingsConfig.messageDuringActiveRunDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={submitBehavior}
-                      onChange={(event) => {
-                        const next = event.target.value as SubmitDuringRunBehavior;
+                      onChange={(nextValue) => {
+                        const next = nextValue as SubmitDuringRunBehavior;
                         setSubmitDuringRunBehavior(next);
                         setSubmitBehavior(next);
                       }}
-                    >
-                      <option value="steer" style={nativeOptionStyle}>{t("settingsConfig.steerCurrentRun")}</option>
-                      <option value="queue" style={nativeOptionStyle}>{t("settingsConfig.queueFollowUp")}</option>
-                    </select>
+                      options={[
+                        { value: "steer", label: t("settingsConfig.steerCurrentRun") },
+                        { value: "queue", label: t("settingsConfig.queueFollowUp") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="word-completion" label={t("settingsConfig.wordCompletion")} description={t("settingsConfig.wordCompletionDesc")} scope="UI">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={wordCompletion}
-                      onChange={(event) => {
-                        const next = event.target.value as WordCompletionMode;
+                      onChange={(nextValue) => {
+                        const next = nextValue as WordCompletionMode;
                         setWordCompletionMode(next);
                         setWordCompletion(next);
                       }}
-                    >
-                      <option value="auto" style={nativeOptionStyle}>{t("settingsConfig.wordCompletionAuto")}</option>
-                      <option value="on" style={nativeOptionStyle}>{t("settingsConfig.wordCompletionOn")}</option>
-                      <option value="off" style={nativeOptionStyle}>{t("settingsConfig.wordCompletionOff")}</option>
-                    </select>
+                      options={[
+                        { value: "auto", label: t("settingsConfig.wordCompletionAuto") },
+                        { value: "on", label: t("settingsConfig.wordCompletionOn") },
+                        { value: "off", label: t("settingsConfig.wordCompletionOff") },
+                      ]}
+                    />
                   </NativeSetting>
                   <BrowserTransportSetting />
                   <NativeSetting searchId="connection-diagnostics" label={t("settingsConfig.connectionDiagnostics")} description={t("settingsConfig.connectionDiagnosticsDesc")} scope="UI">
@@ -1471,36 +1700,39 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10, width: "100%" }}>
                   <NativeSetting searchId="approval-mode" label={t("settingsConfig.approvalMode")} description={t("settingsConfig.approvalModeDesc")} scope="Native OMP">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={nativeSettings?.tools?.approvalMode ?? "yolo"}
-                      onChange={(event) => patchSection("tools", { approvalMode: event.target.value as "always-ask" | "write" | "yolo" })}
-                    >
-                      <option value="always-ask" style={nativeOptionStyle}>{t("settingsConfig.alwaysAsk")}</option>
-                      <option value="write" style={nativeOptionStyle}>{t("settingsConfig.allowWrites")}</option>
-                      <option value="yolo" style={nativeOptionStyle}>{t("settingsConfig.autoApproveYolo")}</option>
-                    </select>
+                      onChange={(nextValue) => patchSection("tools", { approvalMode: nextValue as "always-ask" | "write" | "yolo" })}
+                      options={[
+                        { value: "always-ask", label: t("settingsConfig.alwaysAsk") },
+                        { value: "write", label: t("settingsConfig.allowWrites") },
+                        { value: "yolo", label: t("settingsConfig.autoApproveYolo") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="bash-override" label={t("settingsConfig.bashOverride")} description={t("settingsConfig.bashOverrideDesc")} scope="Native OMP">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={nativeSettings?.tools?.approval?.bash ?? "prompt"}
-                      onChange={(event) => patchApproval({ bash: event.target.value as "allow" | "prompt" | "deny" })}
-                    >
-                      <option value="allow" style={nativeOptionStyle}>{t("settingsConfig.allow")}</option>
-                      <option value="prompt" style={nativeOptionStyle}>{t("settingsConfig.alwaysAsk")}</option>
-                      <option value="deny" style={nativeOptionStyle}>{t("settingsConfig.deny")}</option>
-                    </select>
+                      onChange={(nextValue) => patchApproval({ bash: nextValue as "allow" | "prompt" | "deny" })}
+                      options={[
+                        { value: "allow", label: t("settingsConfig.allow") },
+                        { value: "prompt", label: t("settingsConfig.alwaysAsk") },
+                        { value: "deny", label: t("settingsConfig.deny") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="extension-tool-requests" label={t("settingsConfig.extensionToolRequests")} description={t("settingsConfig.extensionToolRequestsDesc")} scope="Native OMP">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={nativeSettings?.tools?.approval?.extension ?? "prompt"}
-                      onChange={(event) => patchApproval({ extension: event.target.value as "allow" | "prompt" })}
-                    >
-                      <option value="prompt" style={nativeOptionStyle}>{t("settingsConfig.askEveryTime")}</option>
-                      <option value="allow" style={nativeOptionStyle}>{t("settingsConfig.autoApprove")}</option>
-                    </select>
+                      onChange={(nextValue) => patchApproval({ extension: nextValue as "allow" | "prompt" })}
+                      options={[
+                        { value: "prompt", label: t("settingsConfig.askEveryTime") },
+                        { value: "allow", label: t("settingsConfig.autoApprove") },
+                      ]}
+                    />
                   </NativeSetting>
                 </div>
               </div>
@@ -1514,53 +1746,56 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                   <p className="settings-content-subtitle" style={{ margin: "4px 0 16px", fontSize: "var(--text-md)", color: "var(--text-muted)", lineHeight: 1.45 }}>{t("settingsConfig.modelDefaultsDesc")}</p>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 10, width: "100%" }}>
+                  <NativeSetting searchId="default-model" label={t("settingsConfig.defaultModel")} description={t("settingsConfig.defaultModelDesc")} scope="Native OMP">
+                    <button type="button" id="open-omp-model-roles" aria-labelledby="open-omp-model-roles" aria-label={t("settingsConfig.openOmpSettings")} className="settings-back ui-focus-ring" onClick={() => { openModelRolesRef.current = true; onSelectTab("providers"); }}>{t("settingsConfig.openOmpSettings")}</button>
+                  </NativeSetting>
                   <NativeSetting searchId="reasoning" label={t("settingsConfig.reasoning")} description={t("settingsConfig.reasoningDesc")} scope="Native OMP">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={nativeSettings?.defaultThinkingLevel ?? "high"}
-                      onChange={(e) => patchSettings({ defaultThinkingLevel: e.target.value as NativeSettings["defaultThinkingLevel"] })}
-                    >
-                      {["auto", "minimal", "low", "medium", "high", "xhigh", "max"].map((l) => (
-                        <option key={l} value={l} style={nativeOptionStyle}>{l}</option>
-                      ))}
-                    </select>
+                      onChange={(nextValue) => patchSettings({ defaultThinkingLevel: nextValue as NativeSettings["defaultThinkingLevel"] })}
+                      options={["auto", "minimal", "low", "medium", "high", "xhigh", "max"].map((l) => (({ value: l, label: l })))}
+                    />
                   </NativeSetting>
                   {nativeSettings?.defaultThinkingLevel === "auto" && (
                     <NativeSetting searchId="auto-thinking-source" label={t("settingsConfig.autoThinkingSource")} description={t("settingsConfig.autoThinkingSourceDesc")} scope="Native OMP">
-                      <select
+                      <ThemedSelect
                         style={nativeSelectStyle}
                         value={nativeSettings.providers?.autoThinkingSource ?? "classifier"}
-                        onChange={(e) => patchSection("providers", {
-                          autoThinkingSource: e.target.value === "vendor" ? "vendor" : "classifier",
+                        onChange={(nextValue) => patchSection("providers", {
+                          autoThinkingSource: nextValue === "vendor" ? "vendor" : "classifier",
                         })}
-                      >
-                        <option value="classifier" style={nativeOptionStyle}>{t("settingsConfig.autoThinkingClassifier")}</option>
-                        <option value="vendor" style={nativeOptionStyle}>{t("settingsConfig.autoThinkingVendor")}</option>
-                      </select>
+                        options={[
+                          { value: "classifier", label: t("settingsConfig.autoThinkingClassifier") },
+                          { value: "vendor", label: t("settingsConfig.autoThinkingVendor") },
+                        ]}
+                      />
                     </NativeSetting>
                   )}
                   <NativeSetting searchId="verbosity" label={t("settingsConfig.verbosity")} description={t("settingsConfig.verbosityDesc")} scope="Native OMP">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={nativeSettings?.textVerbosity ?? "medium"}
-                      onChange={(e) => patchSettings({ textVerbosity: e.target.value as NativeSettings["textVerbosity"] })}
-                    >
-                      <option value="low" style={nativeOptionStyle}>{t("settingsConfig.verbosityLow")}</option>
-                      <option value="medium" style={nativeOptionStyle}>{t("settingsConfig.verbosityMedium")}</option>
-                      <option value="high" style={nativeOptionStyle}>{t("settingsConfig.verbosityHigh")}</option>
-                    </select>
+                      onChange={(nextValue) => patchSettings({ textVerbosity: nextValue as NativeSettings["textVerbosity"] })}
+                      options={[
+                        { value: "low", label: t("settingsConfig.verbosityLow") },
+                        { value: "medium", label: t("settingsConfig.verbosityMedium") },
+                        { value: "high", label: t("settingsConfig.verbosityHigh") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="personality" label={t("settingsConfig.personality")} description={t("settingsConfig.personalityDesc")} scope="Native OMP">
-                    <select
+                    <ThemedSelect
                       style={nativeSelectStyle}
                       value={nativeSettings?.personality ?? "default"}
-                      onChange={(e) => patchSettings({ personality: e.target.value as NativeSettings["personality"] })}
-                    >
-                      <option value="default" style={nativeOptionStyle}>{t("settingsConfig.personalityDefault")}</option>
-                      <option value="friendly" style={nativeOptionStyle}>{t("settingsConfig.personalityFriendly")}</option>
-                      <option value="pragmatic" style={nativeOptionStyle}>{t("settingsConfig.personalityPragmatic")}</option>
-                      <option value="none" style={nativeOptionStyle}>{t("settingsConfig.personalityNone")}</option>
-                    </select>
+                      onChange={(nextValue) => patchSettings({ personality: nextValue as NativeSettings["personality"] })}
+                      options={[
+                        { value: "default", label: t("settingsConfig.personalityDefault") },
+                        { value: "friendly", label: t("settingsConfig.personalityFriendly") },
+                        { value: "pragmatic", label: t("settingsConfig.personalityPragmatic") },
+                        { value: "none", label: t("settingsConfig.personalityNone") },
+                      ]}
+                    />
                   </NativeSetting>
                   <NativeSetting searchId="thinking-blocks" label={t("settingsConfig.thinkingBlocks")} description={t("settingsConfig.thinkingBlocksDesc")} scope="Native OMP">
                     <ToggleSwitch
@@ -1585,7 +1820,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                   <h2 className="display-serif" style={{ fontSize: 22, fontWeight: 600, margin: 0, color: "var(--text)", letterSpacing: "-0.01em" }}>{t("settingsTabs.providers.label")}</h2>
                   <p className="settings-content-subtitle" style={{ margin: "4px 0 16px", fontSize: 13, color: "var(--text-muted)", lineHeight: 1.45 }}>{t("settingsTabs.providers.description")}</p>
                 </div>
-                <ModelsConfig embedded onClose={onClose} onSaved={onModelsSaved} />
+                <ModelsConfig embedded onClose={onClose} onSaved={onModelsSaved} initialModelRoles={openModelRolesRef.current} />
               </div>
             )}
 
@@ -1648,22 +1883,37 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                   </div>
                 </section>
 
+                {/* Advisor Section */}
+                <section style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border)", paddingTop: 18, width: "100%" }}>
+                  <div className="settings-section-title" style={{ fontSize: 13.5, fontWeight: 600, margin: 0 }}>{t("settingsConfig.advisor")}</div>
+                  <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12.5, lineHeight: 1.45 }}>{t("settingsConfig.advisorDesc")}</p>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4, width: "100%" }}>
+                    <NativeSetting searchId="advisor-enabled" label={t("settingsConfig.advisorEnabled")} description={t("settingsConfig.advisorEnabledDesc")} scope="Native OMP">
+                      <ToggleSwitch
+                        checked={nativeSettings?.advisor?.enabled ?? false}
+                        onChange={(checked) => patchSection("advisor", { enabled: checked })}
+                      />
+                    </NativeSetting>
+                  </div>
+                </section>
+
                 {/* Memory & Auto-Learn Section */}
                 <section style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border)", paddingTop: 18, width: "100%" }}>
                   <div className="settings-section-title" style={{ fontSize: 13.5, fontWeight: 600, margin: 0 }}>{t("settingsConfig.memoryAutoLearn")}</div>
                   <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12.5, lineHeight: 1.45 }}>{t("settingsConfig.memoryAutoLearnDesc")}</p>
                   <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4, width: "100%" }}>
                     <NativeSetting searchId="memory-backend" label={t("settingsConfig.memoryBackend")} description={t("settingsConfig.memoryBackendDesc")} scope="Native OMP">
-                      <select
+                      <ThemedSelect
                         style={nativeSelectStyle}
                         value={nativeSettings?.memory?.backend ?? "mnemopi"}
-                        onChange={(e) => patchSection("memory", { backend: e.target.value as NonNullable<NativeSettings["memory"]>["backend"] })}
-                      >
-                        <option value="off" style={nativeOptionStyle}>{t("settingsConfig.memoryBackendOff")}</option>
-                        <option value="local" style={nativeOptionStyle}>{t("settingsConfig.memoryBackendLocal")}</option>
-                        <option value="mnemopi" style={nativeOptionStyle}>{t("settingsConfig.memoryBackendMnemopi")}</option>
-                        <option value="hindsight" style={nativeOptionStyle}>{t("settingsConfig.memoryBackendHindsight")}</option>
-                      </select>
+                        onChange={(nextValue) => patchSection("memory", { backend: nextValue as NonNullable<NativeSettings["memory"]>["backend"] })}
+                        options={[
+                          { value: "off", label: t("settingsConfig.memoryBackendOff") },
+                          { value: "local", label: t("settingsConfig.memoryBackendLocal") },
+                          { value: "mnemopi", label: t("settingsConfig.memoryBackendMnemopi") },
+                          { value: "hindsight", label: t("settingsConfig.memoryBackendHindsight") },
+                        ]}
+                      />
                     </NativeSetting>
                     <NativeSetting searchId="enable-auto-learn" label={t("settingsConfig.enableAutoLearn")} description={t("settingsConfig.enableAutoLearnDesc")} scope="Native OMP">
                       <ToggleSwitch
@@ -1678,15 +1928,16 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                       />
                     </NativeSetting>
                     <NativeSetting searchId="memory-scope" label={t("settingsConfig.memoryScope")} description={t("settingsConfig.memoryScopeDesc")} scope="Native OMP">
-                      <select
+                      <ThemedSelect
                         style={nativeSelectStyle}
                         value={nativeSettings?.mnemopi?.scoping ?? "per-project"}
-                        onChange={(e) => patchSection("mnemopi", { scoping: e.target.value as NonNullable<NativeSettings["mnemopi"]>["scoping"] })}
-                      >
-                        <option value="per-project" style={nativeOptionStyle}>{t("settingsConfig.memoryScopePerProject")}</option>
-                        <option value="per-project-tagged" style={nativeOptionStyle}>{t("settingsConfig.memoryScopePerProjectTagged")}</option>
-                        <option value="global" style={nativeOptionStyle}>{t("settingsConfig.memoryScopeGlobal")}</option>
-                      </select>
+                        onChange={(nextValue) => patchSection("mnemopi", { scoping: nextValue as NonNullable<NativeSettings["mnemopi"]>["scoping"] })}
+                        options={[
+                          { value: "per-project", label: t("settingsConfig.memoryScopePerProject") },
+                          { value: "per-project-tagged", label: t("settingsConfig.memoryScopePerProjectTagged") },
+                          { value: "global", label: t("settingsConfig.memoryScopeGlobal") },
+                        ]}
+                      />
                     </NativeSetting>
                     <NativeSetting searchId="recall-on-session-start" label={t("settingsConfig.recallOnSessionStart")} description={t("settingsConfig.recallOnSessionStartDesc")} scope="Native OMP">
                       <ToggleSwitch
@@ -1715,20 +1966,23 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                       />
                     </NativeSetting>
                     <NativeSetting searchId="max-attempts" label={t("settingsConfig.maxAttempts")} description={t("settingsConfig.maxAttemptsDesc")} scope="Native OMP">
-                      <select
+                      <ThemedSelect
                         style={nativeSelectStyle}
                         value={String(nativeSettings?.retry?.maxRetries ?? 2)}
-                        onChange={(e) => patchSection("retry", { maxRetries: Number(e.target.value) })}
-                      >
-                        {[0, 1, 2, 3, 4, 5].map((n) => (
-                          <option key={n} value={n} style={nativeOptionStyle}>{n}</option>
-                        ))}
-                      </select>
+                        onChange={(nextValue) => patchSection("retry", { maxRetries: Number(nextValue) })}
+                        options={[0, 1, 2, 3, 4, 5].map((n) => (({ value: n, label: n })))}
+                      />
                     </NativeSetting>
                     <NativeSetting searchId="model-fallback" label={t("settingsConfig.modelFallback")} description={t("settingsConfig.modelFallbackDesc")} scope="Native OMP">
                       <ToggleSwitch
                         checked={nativeSettings?.retry?.modelFallback ?? false}
                         onChange={(checked) => patchSection("retry", { modelFallback: checked })}
+                      />
+                    </NativeSetting>
+                    <NativeSetting searchId="continue-after-usage-reset" label={t("settingsConfig.continueAfterUsageReset")} description={t("settingsConfig.continueAfterUsageResetDesc")} scope="Native OMP">
+                      <ToggleSwitch
+                        checked={nativeSettings?.retry?.continueAfterUsageReset ?? true}
+                        onChange={(checked) => patchSection("retry", { continueAfterUsageReset: checked })}
                       />
                     </NativeSetting>
                   </div>
@@ -1766,7 +2020,7 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                     </NativeSetting>
                   </div>
                 )}
-                {panelsUnavailable ? remoteUnavailable : <McpConfig cwd={panelCwd} sessionId={sessionId} liveOnly={remoteHost} />}
+                {panelsUnavailable ? remoteUnavailable : <McpConfig key={panelCwd ?? ""} cwd={panelCwd} sessionId={sessionId} liveOnly={remoteHost} />}
                 {!cwd && <p style={{ margin: 0, color: "var(--text-muted)", fontSize: 12 }}>{t("settingsConfig.selectWorkspaceForMcp")}</p>}
               </div>
             )}
@@ -1849,6 +2103,14 @@ export function SettingsConfig({ activeTab, toolCallsDefaultCollapsed, onToolCal
                 <AutoResumeSessionsSetting />
 
                 <AgentToolsSetting />
+
+                <AgentToolChainDepthSetting />
+
+                <UnaskedSetting name="agentMessagesUnasked" searchId="agent-messages-unasked" />
+
+                <UnaskedSetting name="githubWritesUnasked" searchId="github-writes-unasked" />
+
+                <GithubActionsPermissionsSetting />
 
                 <UploadRetentionSetting />
 

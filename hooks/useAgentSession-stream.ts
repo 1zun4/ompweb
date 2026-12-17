@@ -7,11 +7,12 @@ import type {
   CustomMessage,
   ExtensionStatusItem,
   ExtensionWidgetItem,
+  SessionContext,
   SessionTreeNode,
 } from "@/lib/types";
 import type { EventStream } from "@/lib/event-stream";
 import type { ThinkingModelMeta } from "@/lib/thinking-levels";
-import type { QueuedMessages, RpcAvailableSlashCommand, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
+import type { QueuedMessages, RpcAvailableSlashCommand, ScheduledPromptInfo, SlowModeScope, TodoPhase, UsageLimitState } from "@/lib/pi-types";
 import type {
   SubagentHistoryEntry,
   SubagentInfo,
@@ -27,13 +28,7 @@ export interface SessionData {
   filePath: string;
   tree: SessionTreeNode[];
   leafId: string | null;
-  context: {
-    messages: AgentMessage[];
-    entryIds: string[];
-    thinkingLevel: string;
-    model: { provider: string; modelId: string } | null;
-    todoPhases: TodoPhase[];
-  };
+  context: SessionContext;
 }
 
 export interface StreamingState {
@@ -181,12 +176,15 @@ export type AgentStateResponse = {
   contextUsage?: { percent: number | null; contextWindow: number; tokens: number | null } | null;
   systemPrompt?: string;
   thinkingLevel?: string;
+  observedThinkingLevel?: string;
+  configuredThinkingLevel?: string;
   fastModeEnabled?: boolean;
   fastModeActive?: boolean;
   slowModeSupported?: boolean;
   slowModeEnabled?: boolean;
   slowModeScope?: SlowModeScope;
   usageLimit?: UsageLimitState;
+  scheduledPrompts?: ScheduledPromptInfo[];
   autoRetryEnabled?: boolean;
   interruptMode?: "immediate" | "wait";
   autoCompactionEnabled?: boolean;

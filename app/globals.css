@@ -1080,7 +1080,7 @@ pre, code {
   margin: 6px 0;
 }
 
-/* Subagent transcript dialog — compact text sizing for raw agent output */
+/* Subagent view — compact text sizing for raw agent output */
 .markdown-subagent-text {
   font-size: 13px;
   line-height: 1.55;
@@ -1775,6 +1775,32 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
   border-radius: 4px;
 }
 
+.sidebar-subagent {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding-inline: 8px;
+  border-inline-start: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.sidebar-subagent > :first-child {
+  flex-shrink: 0;
+}
+@media (hover: hover) {
+  .sidebar-subagent:hover {
+    background: var(--bg-hover);
+  }
+}
+.sidebar-subagent[aria-current] {
+  border-inline-start: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--bg-selected) 70%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+
 .session-item-trailing {
   width: 68px;
   gap: 2px;
@@ -1782,6 +1808,40 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
 }
 .session-item-metadata {
   width: auto;
+  min-width: 24px;
+  position: relative;
+}
+/* The row's pin toggle sits where the timestamp is and shows on hover or
+   keyboard focus, so pinning is one click (as in Codex). Touch rows have no
+   hover and keep Pin in the row menu. */
+.session-item-pin-button {
+  display: none;
+  position: absolute;
+  top: 50%;
+  right: 0;
+  width: 24px;
+  height: 24px;
+  transform: translateY(-50%);
+  color: var(--text-dim);
+}
+.session-item-pin-button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.session-item-pin-button:hover {
+  color: var(--text);
+  background: var(--bg-selected) !important;
+}
+.session-item-pin-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .session-item-row:is(:hover, :focus-within) .session-item-pin-button {
+    display: flex;
+  }
+  .session-item-row:is(:hover, :focus-within) .session-item-time {
+    visibility: hidden;
+  }
 }
 .session-item-time {
   width: 42px;
@@ -1899,10 +1959,7 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
-/* New-session workspace picker: keep the destination legible without turning
-   it into a second prominent form. The folder badge and path provide a quiet
-   visual hierarchy while the native select preserves keyboard and platform
-   behavior. */
+/* New-session destination controls and their themed option lists. */
 .new-session-workspace {
   display: grid;
   gap: 8px;
@@ -1962,7 +2019,33 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
   color: var(--accent);
   pointer-events: none;
 }
-.new-session-workspace-control select {
+.themed-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.themed-select-trigger:hover:not(:disabled) { background: var(--bg-hover); }
+.themed-select-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.themed-select-trigger[aria-invalid="true"] { border-color: var(--status-error); }
+.themed-select-trigger:disabled { opacity: 0.6; cursor: not-allowed; }
+.themed-select-value { flex: 1; min-width: 0; }
+.themed-select-chevron { flex-shrink: 0; color: var(--text-dim); }
+.workspace-select-trigger .themed-select-chevron { display: none; }
+.workspace-select-trigger {
   width: 100%;
   min-width: 0;
   height: 46px;
@@ -1970,7 +2053,8 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
   overflow: hidden;
   border: 0;
   outline: 0;
-  appearance: none;
+  display: flex;
+  align-items: center;
   background: transparent;
   color: var(--text);
   cursor: pointer;
@@ -1978,14 +2062,77 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
   font-size: 15px;
   font-weight: 500;
   line-height: 1.2;
+  text-align: left;
+}
+.themed-select-value {
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.new-session-workspace-control select option {
+.themed-select-item-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.themed-select-positioner {
+  z-index: 1100;
+  min-width: var(--anchor-width);
+  width: max-content;
+  max-width: calc(100vw / var(--ui-scale, 1) - 24px);
+}
+.themed-select-popup {
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
   background: var(--bg-panel);
   color: var(--text);
-  font-family: var(--font-mono);
+  box-shadow: var(--shadow-pop);
+}
+.themed-select-list {
+  max-height: min(320px, calc(var(--available-height) - 8px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 4px;
+}
+.themed-select-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  outline: none;
   font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+}
+.themed-select-item[data-highlighted] {
+  background: var(--bg-hover);
+}
+.themed-select-item[data-selected] {
+  font-weight: 600;
+}
+.themed-select-item[data-disabled] {
+  color: var(--text-dim);
+  cursor: not-allowed;
+}
+.themed-select-item[data-action] {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  color: var(--text-muted);
+}
+.themed-select-indicator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+@media (max-width: 640px) {
+  .themed-select-item {
+    min-height: 44px;
+  }
 }
 .new-session-workspace-chevron {
   position: absolute;
@@ -2171,7 +2318,6 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
 .composer-thinking-control {
   flex: 0 1 auto;
   min-width: 24px !important;
-  max-width: 100px;
 }
 .composer-thinking-glyph {
   display: inline-flex;
@@ -2264,7 +2410,7 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
 }
 @container (max-width: 400px) {
   .composer-thinking-control > button > svg,
-  .composer-thinking-glyph[data-level] + .composer-thinking-label,
+  .composer-thinking-glyph + .composer-thinking-label,
   .composer-fast-control > span,
   .composer-slow-control > span {
     display: none;
@@ -2315,7 +2461,7 @@ html[data-touch-targets="accessible"] :is(.image-lightbox-stepper button, .image
     max-width: 28px;
   }
   .composer-thinking-control > button > svg,
-  .composer-thinking-glyph[data-level] + .composer-thinking-label {
+  .composer-thinking-glyph + .composer-thinking-label {
     display: none;
   }
   .composer-thinking-control > button > .composer-thinking-glyph {
@@ -3044,7 +3190,7 @@ html.dark .dropdown-surface :is(select, option) {
 }
 
 /* Dropdowns take at most half the card and ellipsize long option labels. */
-.settings-card-control:has(> select) {
+.settings-card-control:has(> .themed-select-trigger) {
   flex-shrink: 1;
   max-width: 50%;
 }
@@ -3111,17 +3257,17 @@ html.dark .dropdown-surface :is(select, option) {
 }
 
 @media (max-width: 640px) {
-  /* Stack dropdown rows so the select spans the full card below its label. */
-  .settings-card:has(> .settings-card-control > select),
+  /* Stack dropdown rows so the control spans the full card below its label. */
+  .settings-card:has(> .settings-card-control > .themed-select-trigger),
   .settings-card:has(> .settings-card-control > .compaction-method-order) {
     flex-direction: column;
     align-items: stretch;
     gap: 8px;
   }
-  .settings-card-control:has(> select) {
+  .settings-card-control:has(> .themed-select-trigger) {
     max-width: none;
   }
-  .settings-card-control > select {
+  .settings-card-control > .themed-select-trigger {
     width: 100%;
   }
 }
@@ -3695,6 +3841,7 @@ html[data-touch-targets="accessible"] .right-panel-toolbar {
   }
   .right-panel-toolbar {
     --right-panel-close-width: 44px;
+    --tab-height: 44px;
   }
   html:root .shell-toolbar-btn.right-panel-close-button {
     padding-top: env(safe-area-inset-top, 0px) !important;
@@ -3706,7 +3853,7 @@ html[data-touch-targets="accessible"] .right-panel-toolbar {
   .right-panel-toolbar > div:first-child {
     display: flex;
     align-items: center;
-    min-height: 44px;
+    min-height: var(--tab-height);
   }
   .right-panel-toolbar > [role="toolbar"] > button {
     min-width: 40px;
@@ -3714,10 +3861,6 @@ html[data-touch-targets="accessible"] .right-panel-toolbar {
   }
   .right-panel-toolbar .tabbar-scroll {
     width: 100%;
-  }
-  .right-panel-toolbar .tabbar-scroll,
-  .right-panel-toolbar .tabbar-tab {
-    height: 44px !important;
   }
 }
 
@@ -4663,6 +4806,79 @@ html[data-touch-targets="accessible"] .right-panel-toolbar {
 }
 .skip-link:focus { transform: translateY(0); box-shadow: var(--shadow-pop); }
 
+.git-change-mention-action { background: transparent; color: var(--text-muted); }
+.git-change-mention-action:disabled { color: var(--text-dim); }
+.git-change-mention-action:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+
+.file-explorer-row:not([aria-disabled="true"]):not([aria-current="true"]):hover {
+  background: var(--bg-hover);
+}
+.file-explorer-row:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.file-explorer-row-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 14px;
+  flex-shrink: 0;
+}
+.file-explorer-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.file-explorer-row-action,
+.file-explorer-row-action-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+}
+.file-explorer-row-action {
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  text-decoration: none;
+}
+.file-explorer-row-action:hover {
+  background: var(--bg-selected);
+  color: var(--text);
+}
+.file-explorer-row-action:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+  color: var(--text);
+}
+@media (hover: hover) and (pointer: fine) {
+  .file-explorer-row-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .file-explorer-row:hover .file-explorer-row-actions,
+  .file-explorer-row:focus-within .file-explorer-row-actions,
+  .file-explorer-row[aria-current="true"] .file-explorer-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+@media (max-width: 640px) {
+  .file-explorer-row-action,
+  .file-explorer-row-action-slot {
+    flex-basis: 44px;
+    width: 44px;
+    height: 44px;
+  }
+}
+
 /* Touch target density options (Settings -> Touch Targets). */
 html[data-touch-targets="accessible"] :is(
   .shell-toolbar-btn,
@@ -4903,6 +5119,7 @@ html.omp .extension-choice:has(textarea:focus-visible) { outline-color: var(--ac
   line-height: 20px;
 }
 .extension-dialog-form p { margin: 0 0 4px; color: var(--text-muted); }
+.extension-dialog-form pre { margin: 0; max-width: 100%; overflow-x: auto; }
 .extension-dialog-form fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
 .extension-dialog-form legend { margin-bottom: 8px; padding: 0; font-weight: 600; }
 /* A field's own label opens a new block: more room above it than below it. */
@@ -5004,4 +5221,51 @@ html[data-touch-targets="accessible"] :is(.extension-choice, .extension-field) {
 }
 .session-search-match:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.host-resources-host {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 6px;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease-out-warm);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .host-resources-host:hover {
+    background: var(--bg-hover);
+  }
+}
+
+.host-resources-meters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.host-resources-row {
+  display: grid;
+  grid-template-columns: 9.5em minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.host-resources-dialog {
+  container-type: inline-size;
+}
+
+@container (max-width: 380px) {
+  .host-resources-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
 }

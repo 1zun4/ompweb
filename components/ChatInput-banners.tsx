@@ -1,10 +1,80 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { ListChecks, Target } from "lucide-react";
+import { Clock, ListChecks, Target } from "lucide-react";
 import type { ActiveGoal, ActivePlan } from "@/lib/web-mode-state";
 import { formatGoalElapsed } from "@/lib/web-mode-state";
+import type { ScheduledPromptInfo } from "@/lib/pi-types";
 import { useI18n } from "@/lib/i18n";
+
+const RESET_CLOCK_SAME_DAY_MS = 20 * 3_600_000;
+
+export function formatResetClock(atMs: number, now: number): string {
+  const date = new Date(atMs);
+  return atMs - now > RESET_CLOCK_SAME_DAY_MS
+    ? date.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" })
+    : date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+export type ScheduledPromptView = Pick<ScheduledPromptInfo, "dueAt" | "usageReset"> & { id?: number };
+
+function ScheduledPromptButton({ onClick, color, children }: { onClick: () => void; color: string; children: React.ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      style={{
+        flexShrink: 0,
+        padding: "3px 9px",
+        fontSize: 11,
+        color,
+        background: "transparent",
+        border: `1px solid color-mix(in srgb, ${color} 45%, transparent)`,
+        borderRadius: 6,
+        cursor: "pointer",
+        transition: "background var(--dur-fast) var(--ease-out-warm)",
+      }}
+      onMouseEnter={(e) => { e.currentTarget.style.background = `color-mix(in srgb, ${color} 12%, transparent)`; }}
+      onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+    >
+      {children}
+    </button>
+  );
+}
+
+export function ScheduledPromptBanner({ prompt, onCancel, onSendNow }: {
+  prompt?: ScheduledPromptView | null;
+  onCancel?: (id: number) => void;
+  onSendNow?: (id: number) => void;
+}) {
+  const { t } = useI18n();
+  const [now] = useState(() => Date.now());
+  if (!prompt) return null;
+  const time = formatResetClock(prompt.dueAt, now);
+  const usage = prompt.usageReset;
+  const color = usage ? "var(--status-warning)" : "var(--accent)";
+  const id = prompt.id;
+  return (
+    <div role="status" aria-live="polite" style={{
+      marginBottom: 8, padding: "5px 10px",
+      background: `color-mix(in srgb, ${color} 8%, transparent)`, border: `1px solid color-mix(in srgb, ${color} 25%, transparent)`,
+      borderRadius: 6, fontSize: 12, color,
+      display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6,
+    }}>
+      <Clock size={11} strokeWidth={2} aria-hidden="true" style={{ flexShrink: 0 }} />
+      <span style={{ flex: "1 1 160px", minWidth: 0, overflowWrap: "anywhere" }}>
+        {usage ? t("chatInput.scheduledPrompt.usageReset", { time }) : t("chatInput.scheduledPrompt.plain", { time })}
+        {usage && usage.attempt > 1 && <span style={{ opacity: 0.7, marginLeft: 4 }}>{t("chatInput.scheduledPrompt.attempt", { attempt: usage.attempt, maxAttempts: usage.maxAttempts })}</span>}
+      </span>
+      {id !== undefined && (
+        <span style={{ display: "flex", gap: 6, marginLeft: "auto" }}>
+          {onSendNow && <ScheduledPromptButton onClick={() => onSendNow(id)} color={color}>{usage ? t("chatInput.scheduledPrompt.continueNow") : t("chatInput.scheduledPrompt.sendNow")}</ScheduledPromptButton>}
+          {onCancel && <ScheduledPromptButton onClick={() => onCancel(id)} color={color}>{t("chatInput.scheduledPrompt.cancel")}</ScheduledPromptButton>}
+        </span>
+      )}
+    </div>
+  );
+}
 
 /** Compact action button for the queued follow-up bar. */
 export function QueuedActionButton({

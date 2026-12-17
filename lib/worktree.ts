@@ -1,4 +1,5 @@
 import { execFile } from "child_process";
+import { createHash } from "crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { promisify } from "util";
@@ -60,15 +61,19 @@ export function invalidateProjectCache(): void {
   globalThis.__piProjectCache?.clear();
 }
 
-async function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[], timeout = 10_000): Promise<string> {
   const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
-    timeout: 10_000,
+    timeout,
     maxBuffer: 1024 * 1024,
     // Pin the message locale so error-text matching (e.g. the dirty-worktree
     // detection in the DELETE route) works regardless of system language.
-    env: createGitEnvironment({ LC_ALL: "C" }),
+    env: createGitEnvironment({ LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" }),
   });
   return stdout.trim();
+}
+
+export function fetchBranch(cwd: string, branch: string): Promise<string> {
+  return git(cwd, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], 12_000);
 }
 
 /**
@@ -277,6 +282,24 @@ function sanitizeBranchForDir(branch: string): string {
   return branch.replace(/[\/\\:*?"<>|\s]+/g, "-").replace(/^-+|-+$/g, "");
 }
 
+/** Short stable suffix distinguishing branches whose sanitized directory
+ *  names collide (e.g. "a/b" and "a-b" both sanitize to "a-b"). Only used on
+ *  collision, so already-created worktree directories keep their names. */
+function worktreeDirSuffix(branch: string): string {
+  return createHash("sha256").update(branch).digest("hex").slice(0, 8);
+}
+
+/** Branch checked out at a worktree path, or null when the path is not a
+ *  registered worktree (stray directory, prunable entry, or missing git). */
+async function findWorktreeBranch(cwd: string, worktreePath: string): Promise<string | null> {
+  try {
+    const worktrees = await listWorktrees(cwd);
+    return findWorktreeByPath(worktrees, worktreePath)?.branch ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function addWorktree(cwd: string, branch: string): Promise<{ path: string; branch: string }> {
   const trimmed = branch.trim();
   if (!trimmed) throw new Error("Branch name is required");
@@ -294,26 +317,46 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
 
   const repoRoot = await getRepoRoot(cwd);
   const baseDir = `${resolve(repoRoot)}-worktrees`;
-  const worktreePath = join(baseDir, dirName);
+  // sanitizeBranchForDir is not injective ("a/b" and "a-b" both map to
+  // "a-b"), so a plain exists check refuses the second branch. The base name
+  // is kept as-is so already-created worktrees keep working; only on a real
+  // collision does the directory gain a short hash of the branch name.
+  let worktreePath = join(baseDir, dirName);
   if (existsSync(worktreePath)) {
-    throw new Error(`Directory already exists: ${worktreePath}`);
+    const owner = await findWorktreeBranch(cwd, worktreePath);
+    if (owner === trimmed) {
+      throw new Error(`Directory already exists: ${worktreePath}`);
+    }
+    const disambiguated = join(baseDir, `${dirName}-${worktreeDirSuffix(trimmed)}`);
+    if (existsSync(disambiguated)) {
+      const disambiguatedOwner = await findWorktreeBranch(cwd, disambiguated);
+      if (disambiguatedOwner === trimmed) {
+        throw new Error(`Directory already exists: ${disambiguated}`);
+      }
+      // Distinct error: the directory is taken by something other than this
+      // branch and even the hash-suffixed fallback is occupied, so no safe
+      // directory can be picked automatically.
+      throw new Error(
+        `Worktree directory already exists for a different branch: ${disambiguated}` +
+          (disambiguatedOwner ? ` (checked out branch: ${disambiguatedOwner})` : " (not a registered worktree)"),
+      );
+    }
+    worktreePath = disambiguated;
   }
   mkdirSync(baseDir, { recursive: true });
   if (lstatSync(baseDir).isSymbolicLink() || !samePath(realPathOrSelf(baseDir), baseDir)) throw new Error("Worktree directory must not be a symbolic link");
 
-  // Reuse the branch if it already exists, otherwise create it at HEAD.
-  let branchExists = false;
-  try {
-    await git(repoRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${trimmed}`]);
-    branchExists = true;
-  } catch {
-    branchExists = false;
-  }
+  const exists = (ref: string) => git(repoRoot, ["rev-parse", "--verify", "--quiet", ref]).then(() => true, () => false);
+  const branchExists = await exists(`refs/heads/${trimmed}`);
+  if (!branchExists) await fetchBranch(repoRoot, trimmed).catch(() => {});
+  const onOrigin = !branchExists && await exists(`refs/remotes/origin/${trimmed}`);
 
   const posixWorktreePath = worktreePath.replace(/\\/g, "/");
   try {
     if (branchExists) {
       await git(repoRoot, ["worktree", "add", "--", posixWorktreePath, trimmed]);
+    } else if (onOrigin) {
+      await git(repoRoot, ["worktree", "add", "--track", "-b", trimmed, "--", posixWorktreePath, `origin/${trimmed}`]);
     } else {
       await git(repoRoot, ["worktree", "add", "-b", trimmed, "--", posixWorktreePath]);
     }
@@ -326,7 +369,7 @@ export async function addWorktree(cwd: string, branch: string): Promise<{ path: 
   return { path: worktreePath, branch: trimmed };
 }
 
-export async function removeWorktree(cwd: string, worktreePath: string, force = false): Promise<void> {
+export async function removeWorktree(cwd: string, worktreePath: string, force = false, stillRemovable: () => boolean = () => true): Promise<boolean> {
   const repoRoot = await getRepoRoot(cwd);
   repairWorktreeGitdirs(repoRoot);
   const worktrees = await listWorktrees(cwd);
@@ -339,6 +382,7 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   if (target.isMain) throw new Error("Cannot remove the main worktree");
 
   const posixPath = target.path.replace(/\\/g, "/");
+  if (!stillRemovable()) return false;
   try {
     await git(cwd, ["worktree", "remove", ...(force ? ["--force"] : []), posixPath]);
   } catch (error) {
@@ -353,9 +397,10 @@ export async function removeWorktree(cwd: string, worktreePath: string, force = 
   }
 
   invalidateProjectCache();
+  return true;
 }
 
-function extractGitError(error: unknown): string {
+export function extractGitError(error: unknown): string {
   const stderr = (error as { stderr?: string }).stderr;
   if (typeof stderr === "string" && stderr.trim()) return stderr.trim();
   return error instanceof Error ? error.message : String(error);
