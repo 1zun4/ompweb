@@ -1,4 +1,5 @@
 import type { AgentMessage } from "./types";
+import type { MessageOrigin } from "./message-origin";
 
 // Local mirrors of the omp shapes used by omp-web. omp's SDK packages are
 // Bun-only, so these types are hand-maintained against
@@ -13,6 +14,8 @@ export interface ContextUsage {
 export type UsageLimitState =
   | { stage: "low_priority"; resetsAtSec: number; allowanceLeftPercent?: number }
   | { stage: "wrap_up"; resetsAtSec?: number; extraUsage: boolean };
+
+export type ScheduledPromptInfo = { id: number; text: string; dueAt: number; usageReset?: { attempt: number; maxAttempts: number } };
 
 export type SlowModeScope = "session" | "global";
 
@@ -63,6 +66,8 @@ export interface QueuedMessages {
   followUp: string[];
   /** Native intent IDs aligned with the visible queue slots; null denotes an older uncorrelated message. */
   clientMessageIds?: { steering: (string | null)[]; followUp: (string | null)[] };
+  /** Trusted origins aligned with the visible queue slots; null denotes an ordinary message. */
+  messageOrigins?: { steering: (MessageOrigin | null)[]; followUp: (MessageOrigin | null)[] };
 }
 
 export interface ClientMessageStatus {
@@ -78,6 +83,8 @@ export interface ClientMessageStatus {
 export interface RpcSessionState {
   model?: OmpModel;
   thinkingLevel: string | undefined;
+  configured?: string;
+  configuredThinkingLevel?: string;
   isStreaming: boolean;
   isCompacting: boolean;
   steeringMode: "all" | "one-at-a-time";
@@ -111,6 +118,7 @@ export interface RpcSessionState {
   slowModeScope?: SlowModeScope;
   /** Structured provider usage-limit state; absent outside wrap-up and low priority. */
   usageLimit?: UsageLimitState;
+  scheduledPrompts?: ScheduledPromptInfo[];
   /** omp's reported output throughput; null/undefined when not generating. */
   tokensPerSecond?: number | null;
 }
@@ -139,14 +147,18 @@ export interface WebSessionState {
   queuedMessages: QueuedMessages;
   supportsClientMessageIds?: boolean;
   contextUsage: ContextUsage | null;
-  systemPrompt: string;
+  /** Absent when the client asked for the prompt-less shape (`?systemPrompt=0`). */
+  systemPrompt?: string;
   thinkingLevel: string;
+  observedThinkingLevel?: string;
+  configuredThinkingLevel?: string;
   fastModeEnabled: boolean;
   fastModeActive?: boolean;
   slowModeSupported: boolean;
   slowModeEnabled: boolean;
   slowModeScope?: SlowModeScope;
   usageLimit?: UsageLimitState;
+  scheduledPrompts?: ScheduledPromptInfo[];
   autoRetryEnabled?: boolean;
   tokensPerSecond?: number | null;
   todoPhases: TodoPhase[];
@@ -233,6 +245,16 @@ export interface RpcAskDialogAnswer {
   selectedOptions: string[];
   customInput?: string;
 }
+
+/**
+ * One answer to a blocking dialog, from the web dialog or the notification
+ * answer endpoint. Exactly one variant is sent.
+ */
+export type ExtensionUiResponse =
+  | { value: string }
+  | { confirmed: boolean }
+  | { cancelled: true }
+  | { answers: RpcAskDialogAnswer[] };
 
 /**
  * A submitted whole-form ask (omp's `formDialog`), by control `name`: radios, single checkboxes and

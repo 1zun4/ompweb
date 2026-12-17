@@ -54,6 +54,15 @@ test("agent markup never becomes live HTML: scripts, handlers and buttons are dr
   assert.equal(window.pwned, undefined);
 });
 
+test("form options preserve preformatted text and indentation", () => {
+  renderForm(`<form><label><input type="radio" name="choice" value="one"> Example <pre>first line\n  indented second line</pre></label></form>`);
+  const pre = screen.getByRole("radio", { name: /Example/ }).closest("label").querySelector("pre");
+  assert.ok(pre);
+  assert.equal(pre.textContent, "first line\n  indented second line");
+  assert.equal(pre.tabIndex, 0);
+  assert.ok(screen.getByRole("radio", { name: /indented second line/ }));
+});
+
 test("changed answers are submitted, an unchecked radio group is omitted", async () => {
   const user = userEvent.setup();
   const responses = renderForm(`<form>
@@ -112,4 +121,19 @@ test("controls named like HTMLFormElement members still submit", async () => {
   const responses = renderForm(`<form><input name="elements" value="a"><input name="reportValidity" value="b"><input name="querySelectorAll" value="c"><input name="submit" value="d"><input name="checkValidity" value="e"></form>`);
   await user.click(screen.getByRole("button", { name: "Submit" }));
   assert.deepEqual(responses, [{ data: { elements: "a", reportValidity: "b", querySelectorAll: "c", submit: "d", checkValidity: "e" } }]);
+});
+
+test("a choice's label keeps its text and inline markup in one block beside the control", () => {
+  // The row is a flex container: without the wrapper every text run and <code> became its own column.
+  renderForm(`<form><fieldset><legend>Get omp</legend>
+    <label><input type="radio" name="npm" value="download" checked> Download the matching <code>ompweb-omp</code> and <strong>check</strong> its sha256.</label>
+    <label><input type="radio" name="npm" value="bundle"> Bundle it</label>
+  </fieldset></form>`);
+  const label = screen.getByRole("radio", { name: /Download the matching/ }).closest("label");
+  const [control, text, ...rest] = label.children;
+  assert.equal(control.type, "radio");
+  assert.equal(rest.length, 0, "the label has exactly two flex items: the control and one text block");
+  assert.equal(text.className, "extension-choice-text");
+  assert.ok(text.querySelector("code"), "inline markup stays inside the text block");
+  assert.equal(text.textContent.trim(), "Download the matching ompweb-omp and check its sha256.");
 });

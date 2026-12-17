@@ -1,5 +1,6 @@
 // Types mirrored from oh-my-pi coding-agent session-entries (v3 format).
 import type { HtmlFormData, RpcAskDialogQuestion, TodoPhase } from "./pi-types";
+import type { MessageOrigin, SessionOriginRef } from "./message-origin";
 
 // omp-web cannot import the Bun-only @oh-my-pi packages, so the on-disk
 // shapes are re-declared here. Legacy pi v1/v2 fields are kept optional.
@@ -26,6 +27,8 @@ export interface SessionEntryBase {
   id: string;
   parentId: string | null;
   timestamp: string;
+  /** Active conversation leaf preserved by an out-of-band entry (omp). */
+  activeLeafId?: string | null;
   /** Client intent metadata stored on native message/custom-message entries, never sent to the model. */
   clientMessageId?: string;
 }
@@ -78,6 +81,8 @@ export interface UserMessage {
   clientMessageId?: string;
   /** Rendered from a `branch_summary` entry, not a real prompt: omp cannot branch at it. */
   branchSummary?: true;
+  /** Server-authored provenance, stored outside the native message entry and never supplied by browser commands. */
+  origin?: MessageOrigin;
 }
 
 export interface AssistantMessage {
@@ -231,6 +236,22 @@ export interface UiFormDialogResult {
   data: HtmlFormData;
 }
 
+export type AgentConfirmPayload =
+  | {
+      kind: "send_to_session";
+      from: SessionOriginRef;
+      to: SessionOriginRef | null;
+      message: string;
+    }
+  | {
+      kind: "new_session";
+      from: SessionOriginRef;
+      host: { id: string; label: string };
+      cwd: string;
+      name: string | null;
+      message: string | null;
+    };
+
 /** What an omp dialog method returns; a cancel sends no value. */
 export type UiDialogValue = string | boolean | UiAskDialogResult | UiFormDialogResult | UiApprovalAnswer;
 
@@ -240,7 +261,7 @@ export type UiDialogValue = string | boolean | UiAskDialogResult | UiFormDialogR
  */
 export type UiDialogRequest = { type: "ui_request"; id: number | string; expiresAt?: number } & (
   | { method: "select"; args: [title: string, options: UiSelectItem[], dialogOptions?: UiDialogOptionsArg] }
-  | { method: "confirm"; args: [title: string, message: string, dialogOptions?: UiDialogOptionsArg] }
+  | { method: "confirm"; args: [title: string, message: string, dialogOptions?: UiDialogOptionsArg]; serverPayload?: AgentConfirmPayload }
   | { method: "input"; args: [title: string, placeholder?: string | null, dialogOptions?: UiDialogOptionsArg] }
   | {
       method: "editor";
@@ -295,6 +316,8 @@ export interface ModelChangeEntry extends SessionEntryBase {
   model?: string;
   /** Model role ("default", "smol", ...); undefined means "default". */
   role?: string;
+  /** True on a retry-fallback hop, false when the primary model returns. */
+  resolvedModelIsFallback?: boolean;
   /** Legacy pi format kept for pre-migration files. */
   provider?: string;
   modelId?: string;
@@ -449,6 +472,7 @@ export interface SessionInfo {
   /** Registered logical identity; physical owner/cwd/projectRoot remain unchanged. */
   poolId?: string;
   projectId?: string;
+  scheduledPrompt?: { dueAt: number; usageReset: boolean };
 }
 
 /** Metadata for a gzip-compressed session in OMP's archive tree. */
@@ -510,6 +534,9 @@ export interface SessionContext {
   messages: AgentMessage[];
   entryIds: string[]; // parallel to messages — the session entry id for each message
   thinkingLevel: string;
+  /** Unlike the compatibility field above, absent when no effective level was recorded. */
+  observedThinkingLevel?: string;
+  configuredThinkingLevel?: string;
   model: { provider: string; modelId: string } | null;
   /** Latest persisted todo snapshot on the selected session branch. */
   todoPhases: TodoPhase[];
@@ -559,6 +586,7 @@ export interface OutboxEntry {
   message: string;
   images?: { type: "image"; data: string; mimeType: string }[];
   uploads?: string[];
+  origin?: MessageOrigin;
   state: "held" | "waiting_host" | "delivering" | "failed" | "delivered";
   error?: string;
   /** A lost reply: omp may have it; never resent by itself. */

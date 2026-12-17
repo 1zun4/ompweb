@@ -11,7 +11,7 @@
 **Owners and places:**
 - **integration-ci** — `andrebrait/integration-ci` (a local checkout), CI reads its `main`; the script's only home. Tasks I1, I2, I3.
 - **fork-ci** — orphan branch `fork-ci` of `ompweb-dev/oh-my-pi`, in a worktree of the local oh-my-pi checkout. Sources: integration-ci at `5db42d1`. Tasks K1–K7.
-- **ompweb** — `kahme247/ompweb`, PR #473 (`feat/omp-runner`). Tasks W1–W3.
+- **ompweb** — `ompweb-dev/ompweb`, PR #473 (`feat/omp-runner`). Tasks W1–W3.
 
 Order: I1 → K1–K4 → K5 → K6 → W1+W2+I2 (PR B) → W3 (PR C) → K7 → I3.
 
@@ -84,7 +84,7 @@ Order: I1 → K1–K4 → K5 → K6 → W1+W2+I2 (PR B) → W3 (PR C) → K7 →
 
 - [x] `scripts/fake-npm/npm`: a stub `npm` that, for `publish <tarball>`, copies the tarball into `$OMP_PACK_OUT` and exits 0; anything else exits 0 without network.
 - [x] `omp.yml` job `pack` (needs `version`, `natives`; `contents: read`; fork code at `inputs.sha`): `./.github/actions/bun-install`; utils+natives version lines; `natives-*` artifacts into `packages/natives/native`; `PATH="$GITHUB_WORKSPACE/ci/scripts/fake-npm:$PATH" bun scripts/ci-release-publish.ts` (12 JS tarballs); `bun scripts/ci-release-publish.ts --native-leaf <tag>` for `linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64`; `index.json`; zip `omp-packages-<version>.zip`; fail unless 18 tarballs; artifact `omp-packages`. `publish` needs `pack`.
-- [x] `omp-auto.yml` `release`: upload the zip. Prune: skip the tag in `kahme247/ompweb` `main` `runner/omp-build.json` (`gh api repos/kahme247/ompweb/contents/runner/omp-build.json`; missing → nothing extra kept).
+- [x] `omp-auto.yml` `release`: upload the zip. Prune: skip the tag in `ompweb-dev/ompweb` `main` `runner/omp-build.json` (`gh api repos/ompweb-dev/ompweb/contents/runner/omp-build.json`; missing → nothing extra kept).
 - [x] Verify `actionlint`. Commit `ci: attach the npm packages to each integration release`.
 
 ### Task K5 (fork, operational; user is fork admin): cut-over round
@@ -101,7 +101,7 @@ Order: I1 → K1–K4 → K5 → K6 → W1+W2+I2 (PR B) → W3 (PR C) → K7 →
 
 - [ ] Replace the `~/.config/integration` symlink with a directory: per-file symlinks into the integration-ci checkout's `config/` for everything but the omp config and fixups (keep `.retired-*`); `root--git--oh-my-pi.sh` and `fixups/root--git--oh-my-pi` → the `fork-ci` worktree's `config/…`.
 - [x] In the oh-my-pi checkout: `git fetch origin && git branch -f integration origin/integration-release && integration build && integration deploy`.
-- [ ] Verify: the deployed omp's `--version` prints the stamped version; `HOME=$(mktemp -d) <deployed omp> update --check` asks `api.github.com/repos/ompweb-dev/oh-my-pi` and reports up to date; `integration prs` still finds the graphify, superpowers and ompweb configs. Other machines on older fork binaries: install this release by hand once.
+- [ ] Verify: the deployed omp's `--version` prints the stamped version; `HOME=$(mktemp -d) <deployed omp> update --check` asks `api.github.com/repos/ompweb-dev/oh-my-pi` and reports up to date; `integration prs` still finds the superpowers and ompweb configs. Other machines on older fork binaries: install this release by hand once.
 
 ### Task W1 (ompweb): runner against the fork's packages (spec W1)
 
@@ -147,7 +147,7 @@ Order: I1 → K1–K4 → K5 → K6 → W1+W2+I2 (PR B) → W3 (PR C) → K7 →
 
 - [ ] Delete the files listed in the spec's cleanup section; superseded line in `docs/specs/2026-11-11-omp-auto-integration-design.md`; trim README's oh-my-pi section; `bash integration.test.sh` passes. Commit `omp: the round moved to the fork's fork-ci branch`; push `main`.
 - [ ] `gh release delete oh-my-pi -R andrebrait/integration-ci --cleanup-tag --yes`; same for `apple-sdk`; `gh secret delete` `OMP_FORK_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` if `grep -rn 'secrets\.' .github` no longer names them.
-- [ ] Verify: `integration build` for graphify, superpowers and ompweb still finds its config.
+- [ ] Verify: `integration build` for superpowers and ompweb still finds its config.
 
 ## Rollback
 

@@ -48,7 +48,7 @@ and you create branch `codex/worktree-help`, the worktree is created under:
 /Users/alex/Documents/Workspace/my-project-worktrees/codex-worktree-help
 ```
 
-If the branch already exists, ompweb adds a worktree for that branch. If it does not exist, ompweb creates the branch from the current `HEAD`.
+If the branch already exists locally, ompweb adds a worktree for that branch. If it exists only on `origin`, ompweb creates a local branch that tracks `origin/<branch>`. Otherwise ompweb creates the branch from the current `HEAD`.
 
 ## Removing a Worktree
 
@@ -61,6 +61,8 @@ Removing a worktree does not delete:
 - The main checkout.
 
 If the worktree has uncommitted or untracked files, Git refuses the removal. ompweb then offers a force remove action. Force removal discards the uncommitted files in that checkout, so use it only when you no longer need those changes.
+
+The cleanup button in the Worktrees tab removes every worktree whose sessions were all deleted or archived, after showing you the list. It keeps the branches, worktrees with uncommitted changes, and worktrees no session ever ran in. A worktree whose sessions were deleted before this version is kept too, since ompweb has no record of them; remove it with its remove button.
 
 ## Sessions and Worktrees
 

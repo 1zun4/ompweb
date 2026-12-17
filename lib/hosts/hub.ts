@@ -5,13 +5,17 @@
 import { randomUUID } from "node:crypto";
 import { posix, win32 } from "node:path";
 import { readBodyWithinLimit } from "../bounded-form-data";
+import { BRANCH_UPDATE_TIMEOUT_MS } from "../git-branches";
 import type { RpcTransport } from "../omp/rpc-transport";
 import type { ProjectRegistryEntry } from "../project-registry";
 import { isValidSessionId } from "../session-file-references-core";
 import { appendTransportSamples, transportMetricsPath } from "../transport-metrics";
 import { isRecord } from "../type-guards";
 import type { HostCapacity } from "./capacity";
+import type { HostResources } from "./resource-types";
 import type { ArchivedSessionInfo, SessionInfo } from "../types";
+import { hasPlausibleNumbers } from "../usage-service";
+import type { CostQualityTier, UsageRecord } from "../usage-types";
 import { isLinkUp, type Host, type HostStatus, type SpawnRequest, type SpawnResult } from "./host";
 import {
   CREATION_ID_RE,
@@ -51,16 +55,31 @@ import type { SessionOps } from "./session-ops";
 import { confirmPooledChild, pooledStartForChild } from "./pool-starts";
 import { loadPools, type HostPool } from "./pools";
 import { validateHostTools } from "./shared-requests";
-import type { HostSoftwareUpdate, HostUpdateInfo, HostUpdateOperation, HostUpdateTarget } from "./update-types";
+import type { ApprovedReleasePin, HostOmpUpdate, HostSoftwareUpdate, HostUpdateBlocker, HostUpdateCompatibility, HostUpdateInfo, HostUpdateOperation, HostUpdateTarget } from "./update-types";
 import { isUpdateDisabled } from "../update-policy";
 import { WORKSPACE_OP_PARAMS, type WorkspaceFileEvent, type WorkspaceOps } from "../workspace-types";
 import { validWorkspaceResult } from "./workspace-results";
+import { closeMaintenanceHost, freezeMaintenance, getMaintenanceHost, MaintenanceError, onMaintenanceChange, requestMaintenance } from "./maintenance-hub";
+import type { MaintenanceHello } from "./maintenance-protocol";
+import { observeLegacyUpgrade, rejectLegacyBootstrap, startLegacyUpgrade } from "./legacy-upgrades";
+import { recoveryHelperRelease } from "../recovery-release";
+import { checkHostRecovery, HostRecoveryRefusal, startHostRecovery } from "./recovery";
+import { getHostUpdateOperation } from "./updates";
+import { validateApprovedReleasePin } from "./update-worker";
+
+/** Old daemons keep their updater, never their session protocol. */
+const legacyUpgradeVersion = (version: number | null): boolean => version === 10 || version === 11;
+const upgradeOnly = (link: Link): boolean => legacyUpgradeVersion(link.hostVersion);
+const upgradeOp = (op: string): boolean => op === "checkUpdates" || op === "updateSoftware";
 
 /** Liveness and op timeouts from LINK_LIMITS; tests shorten them. */
 export const linkTimings = {
   pingMs: LINK_LIMITS.pingMs,
   offlineMs: LINK_LIMITS.offlineMs,
   opTimeoutMs: LINK_LIMITS.opTimeoutMs,
+  /** A host op unanswered past this logs one warning naming the host and op, so the next slow op is diagnosable
+   * from the log alone; the warning changes nothing about the op, which still fails at its own timeout. */
+  slowOpWarnMs: 10_000,
 };
 
 /** What the hub keeps on each link socket (Bun's `ws.data`): the host its token named, and whether its hello came. */
@@ -93,7 +112,10 @@ interface PendingOp {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+  /** Fires once while the op is still waiting, unless the op settles or fails first. */
+  warnTimer?: NodeJS.Timeout;
   sessionId?: string | null;
+  recoveryId?: string;
   /** Result bytes from the binary frames sent ahead of their `res`, in order (views into those frames). */
   blob: Uint8Array[];
   blobBytes: number;
@@ -133,17 +155,23 @@ interface Link {
   /** Shared lifecycle (v7) is advertised independently of the v8 pool extensions. */
   shared: boolean;
   capacity: CapacitySnapshot | null;
+  resources: { sample: HostResources; receivedAt: number } | null;
   /** v10: the daemon's last cluster configuration report (`config_state`, or a `clusterConfig` answer); null until one. */
   configState: ConfigState | null;
   /** v10: that report says the configuration the host holds is this server's (a non-member holding it gets `restore`). */
   configOwned: boolean;
   /** `clusterConfig` ops sent and not answered: the sync never piles another on. */
   configOps: number;
+  /** v10: a `config_state` arrived since the link came up: from then on reports, never op answers, set `configState`. */
+  configReported: boolean;
   ompVersion: string | null;
   ompwebVersion: string | null;
   workspaceOps: Set<string>;
   platform: string | null;
   lastSeenAt: string | null;
+  recoveryHome?: string;
+  recoveryInventory?: HelloChannel[];
+  recovery?: { id: string; channel?: string; lines: Set<string>; phase?: "prepare" | "commit" | "cancel"; requestId?: string };
   autoApprove: boolean;
   notifier: boolean;
   /** The socket whose hello this link took; null while the daemon has none. */
@@ -267,9 +295,11 @@ function linkFor(id: string): Link {
       hostVersion: null,
       shared: false,
       capacity: null,
+      resources: null,
       configState: null,
       configOwned: false,
       configOps: 0,
+      configReported: false,
       ompVersion: null,
       ompwebVersion: null,
       workspaceOps: new Set(),
@@ -386,8 +416,22 @@ function flush(link: Link): void {
  * server must not reach the children. */
 function sendDown(link: Link, body: Unsequenced<DownMessage>, key: string): void {
   if (hub().frozen) return;
+  if (upgradeOnly(link) && !(
+    body.type === "req" && (upgradeOp(body.op) || link.recovery && link.pending.get(body.id)?.recoveryId === link.recovery.id)
+    || body.type === "stdin" && link.recovery && body.ch === link.recovery.channel && link.recovery.lines.has(body.line)
+  )) throw new HostOpError(426, "host_upgrade_required", "Update this host before using its application protocol");
   const line = encodeQueued(body);
   const size = Buffer.byteLength(line);
+  // The downlink backlog is bounded (spec D6): a command that would take the
+  // queued plus unacknowledged bytes past downlinkBacklogBytes is rejected
+  // before anything is recorded, so its caller hears it at once instead of
+  // at the op timeout, and it is never delivered later. Control messages
+  // (kill, interest, host_tools) are small and keep liveness and cleanup
+  // working on a saturated link; they bypass the cap.
+  if ((body.type === "req" || body.type === "stdin")
+    && link.outboxBytes + link.sender.queuedBytes + size > LINK_LIMITS.downlinkBacklogBytes) {
+    throw new LinkLimitError(`downlink backlog exceeds ${LINK_LIMITS.downlinkBacklogBytes} bytes`);
+  }
   // Ahead of it: what is queued or unacked on this link (counters, no scan); fairness may send it before some of that.
   const sample = { at: Date.now(), t: performance.now(), bytes: size, bytesAhead: link.outboxBytes + link.sender.queuedBytes, session: sessionOf(link, body) };
   link.sender.push(key, { line, size, sample });
@@ -478,6 +522,7 @@ function failOp(link: Link, id: string, error: Error): void {
   if (!pending) return;
   link.pending.delete(id);
   clearTimeout(pending.timer);
+  if (pending.warnTimer) clearTimeout(pending.warnTimer);
   link.sender.drop(id);
   released(link, link.outbox.drop((m) => m.key === id));
   pending.reject(error);
@@ -492,12 +537,14 @@ function failAllOps(link: Link, error: () => Error): void {
 function endSocket(link: Link): void {
   link.socket = null;
   link.capacity = null;
+  link.resources = null;
   recordDropped(link);
   // Upload bytes not sent yet go nowhere now: each upload resumes from the host's offset (uploadStart).
   link.sender.dropBlobs();
   failAllOps(link, () => new HostOpError(503, "host_offline", `${labelOf(link.id)} is offline`));
   notify(hub().uploadListeners, link.id, null);
   endWorkspaceWatches(link.id);
+  notify(hub().changeListeners);
 }
 
 function stopTimers(link: Link): void {
@@ -560,8 +607,10 @@ const stopping = () => json({ error: "omp-web is shutting down" }, 503);
  */
 export function freezeHostLinks(): void {
   hub().frozen = true;
+  freezeMaintenance();
   for (const link of hub().links.values()) {
     link.capacity = null;
+    link.resources = null;
     recordDropped(link);
     link.socket?.close(LINK_CLOSE.goingAway, "omp-web is restarting");
   }
@@ -680,7 +729,11 @@ function onFirstFrame(ws: LinkSocket, data: string | Uint8Array): void {
   } catch {
     return refuse();
   }
-  if (versionMismatch(link, raw)) return ws.close(LINK_CLOSE.versionMismatch, JSON.stringify({ serverVersion: LINK_PROTOCOL_VERSION }));
+  const version = helloVersion(raw);
+  const legacy = legacyUpgradeVersion(version);
+  if ((!legacy && versionMismatch(link, raw)) || (legacy && link.socket && !upgradeOnly(link))) {
+    return ws.close(LINK_CLOSE.versionMismatch, JSON.stringify({ serverVersion: LINK_PROTOCOL_VERSION }));
+  }
   let hello: UpMessage | UnknownMessage;
   try {
     hello = decodeUp(data);
@@ -694,11 +747,21 @@ function onFirstFrame(ws: LinkSocket, data: string | Uint8Array): void {
 
 function openLink(link: Link, ws: LinkSocket, hello: Hello): void {
   // One link per host: the newest wins and the previous daemon exits.
+  if (legacyUpgradeVersion(hello.v) || upgradeOnly(link)) {
+    // Nothing from another protocol, or an uncertain previous update, is replayed through the shim.
+    failAllOps(link, () => new HostOpError(503, "transport_lost", "The host update connection was replaced"));
+    link.sender = new LinkSender();
+    link.outbox = new Outbox();
+    link.outboxBytes = 0;
+    link.unacked = 0;
+  }
   const previous = link.socket;
   link.socket = ws;
   link.capacity = null;
+  link.resources = null;
   link.configState = null;
   link.configOwned = false;
+  link.configReported = false;
   previous?.close(LINK_CLOSE.replaced, "replaced by a newer link");
   if (previous) {
     // Upload bytes the old socket may have lost must not be followed by later ones on this socket: they resume instead.
@@ -719,8 +782,8 @@ function openLink(link: Link, ws: LinkSocket, hello: Hello): void {
   released(link, link.outbox.ack(hello.ack));
   link.unknownLog.reset();
   link.hostVersion = hello.v;
-  link.shared = true;
-  link.notifier = hello.link?.notifier === true;
+  link.shared = !upgradeOnly(link);
+  link.notifier = !upgradeOnly(link) && hello.link?.notifier === true;
   enqueue(link, encodeLine({ type: "welcome", v: hello.v, hostId: link.id }));
   // Resend what the daemon has not applied, in order and paced, before anything new.
   link.sentSeq = hello.ack;
@@ -729,15 +792,22 @@ function openLink(link: Link, ws: LinkSocket, hello: Hello): void {
   flush(link);
   link.ompVersion = hello.ompVersion;
   link.ompwebVersion = hello.ompwebVersion ?? null;
-  link.workspaceOps = new Set(hello.workspaceOps ?? []);
+  link.workspaceOps = new Set(upgradeOnly(link) ? [] : hello.workspaceOps ?? []);
   endWorkspaceWatches(link.id);
   link.platform = hello.platform;
+  link.recoveryHome = hello.home;
+  link.recoveryInventory = hello.channels;
   link.autoApprove = hello.autoApproveExtension;
   sawDaemon(link);
   persistLastSeen(link);
   clearInterval(link.pingTimer);
   link.pingTimer = setInterval(() => enqueue(link, encodeLine({ type: "ping" })), linkTimings.pingMs);
   link.pingTimer.unref?.();
+  if (upgradeOnly(link)) {
+    link.listedSessions = new Set();
+    setStatus(link, "needs-upgrade");
+    return;
+  }
   setStatus(link, hello.ompVersion === null ? "omp-missing" : "online");
   reattach(link, hello.channels);
   notify(hub().helloListeners, link.id, hello.channels);
@@ -832,6 +902,9 @@ function reattach(link: Link, listed: HelloChannel[], refreshExisting = true): v
       if (refreshExisting || identityChanged) existing.deliverResync();
       continue;
     }
+    // The legacy recovery's own channel runs its bootstrap, not a session: a wrapper adopting it numbers its commands from 1 like the
+    // bootstrap, so the recovery reader takes the wrapper's get_state reply for the bootstrap's, closes the channel and drops the real result.
+    if (hello.creationId !== undefined && hello.creationId === link.recovery?.id) continue;
     if ([...link.pending.values()].some(op => op.op === "open" && op.sessionId === sessionId)) continue;
     const child = new RemoteRpcTransport(link.id, ch, sessionId);
     child.spawned = true;
@@ -899,13 +972,28 @@ function configCurrent(link: Link): boolean {
 /** `whole`: for a `part` that completes a line, that line decoded. `joined`: that line itself, which gets no dedup of
  * its own (its parts were deduped). */
 function applyUp(link: Link, message: UpMessage | UnknownMessage, whole?: UpMessage | UnknownMessage, joined = false): void {
+  if (upgradeOnly(link) && message.type === "channels_changed") {
+    if (joined || link.up.applied(message.seq)) link.recoveryInventory = message.channels;
+    return;
+  }
+  const recoveryOutput = (message.type === "stdout" || message.type === "stderr" || message.type === "exit")
+    && message.ch === link.recovery?.channel;
+  if (upgradeOnly(link) && !recoveryOutput && !["ping", "pong", "hello", "ack", "unknown", "part", "res"].includes(message.type)) {
+    if ("seq" in message && message.seq !== null) link.up.applied(message.seq);
+    return;
+  }
   if (message.type === "ping") return enqueue(link, encodeLine({ type: "pong" }));
   if (message.type === "pong" || message.type === "hello" || message.type === "ack") return;
+  if (message.type === "resources") {
+    link.resources = { sample: message.sample, receivedAt: performance.now() };
+    return;
+  }
   if (message.type === "capacity") {
     link.capacity = { sample: message.sample, receivedAt: performance.now() };
     return;
   }
   if (message.type === "config_state") {
+    link.configReported = true;
     noteConfigState(link, message.state, message.owned);
     return;
   }
@@ -918,6 +1006,28 @@ function applyUp(link: Link, message: UpMessage | UnknownMessage, whole?: UpMess
   }
   // Already applied before a resend.
   if (!joined && !link.up.applied(message.seq)) return;
+  if (message.type === "channels_changed") link.recoveryInventory = message.channels;
+  if (recoveryOutput && link.recovery) {
+    if (message.type === "stdout") {
+      let frame: unknown;
+      try { frame = JSON.parse(message.line); } catch { return; }
+      if (isRecord(frame) && String(frame.id) === (link.recovery.requestId ?? "1") && (frame.t === "res" || frame.type === "response")) {
+        const recovery = link.recovery;
+        const data = isRecord(frame.data) ? frame.data : null;
+        const failed = frame.ok === false || frame.success === false || !!(data && typeof data.exitCode === "number" && data.exitCode !== 0);
+        if (failed) {
+          rejectLegacyBootstrap(link.id, recovery.id, data && typeof data.exitCode === "number"
+            ? `The fixed recovery bootstrap exited with code ${data.exitCode}; the host did not acknowledge an upgrade`
+            : "The legacy runner refused the fixed recovery bootstrap; no upgrade was acknowledged");
+        }
+        // Historical hosts refuse a new runner while the staged update is running; retain this preparation lease.
+        if (recovery.phase === "prepare" && !failed) return;
+        void request(link.id, "close", { ch: recovery.channel }, linkTimings.opTimeoutMs, undefined, recovery.id)
+          .catch(() => {}).finally(() => { if (link.recovery === recovery) link.recovery = undefined; });
+      }
+    } else if (message.type === "exit") link.recovery = undefined;
+    return;
+  }
   switch (message.type) {
     case "part":
       return whole ? applyUp(link, whole, undefined, true) : undefined;
@@ -925,6 +1035,9 @@ function applyUp(link: Link, message: UpMessage | UnknownMessage, whole?: UpMess
       return link.channels.get(message.ch)?.deliverLine(message.line);
     case "stderr":
       return link.channels.get(message.ch)?.deliverStderr(message.chunk);
+    case "omp_version":
+      link.ompVersion = message.ompVersion;
+      return setStatus(link, link.status === "omp-missing" ? "online" : link.status);
     case "resync":
       return link.channels.get(message.ch)?.deliverResync();
     case "exit": {
@@ -962,6 +1075,7 @@ function settle(link: Link, message: Res): void {
   if (!pending) return;
   link.pending.delete(message.id);
   clearTimeout(pending.timer);
+  if (pending.warnTimer) clearTimeout(pending.warnTimer);
   const label = labelOf(link.id);
   if (!message.ok) {
     const { status, code, message: text } = message.error;
@@ -982,11 +1096,14 @@ function settle(link: Link, message: Res): void {
   }
 }
 
-function request(hostId: string, op: HostOpName, args: Record<string, unknown>, timeoutMs = linkTimings.opTimeoutMs, accept?: (value: unknown) => unknown): Promise<unknown> {
+function request(hostId: string, op: HostOpName, args: Record<string, unknown>, timeoutMs = linkTimings.opTimeoutMs, accept?: (value: unknown) => unknown, recoveryId?: string): Promise<unknown> {
   const link = linkFor(hostId);
   const label = labelOf(hostId);
   if (hub().frozen) return Promise.reject(new HostOpError(503, "server_stopping", "omp-web is shutting down"));
-  if (!link.socket || !isLinkUp(link.status)) {
+  if (upgradeOnly(link) && !upgradeOp(op) && !(recoveryId && recoveryId === link.recovery?.id)) {
+    return Promise.reject(new HostOpError(426, "host_upgrade_required", "Update this host before using its application protocol"));
+  }
+  if (!link.socket || (!isLinkUp(link.status) && !upgradeOnly(link))) {
     return Promise.reject(new HostOpError(503, "host_offline", `${label} is offline`));
   }
   const { promise, resolve, reject } = Promise.withResolvers<unknown>();
@@ -994,15 +1111,23 @@ function request(hostId: string, op: HostOpName, args: Record<string, unknown>, 
   const timer = setTimeout(() => failOp(link, id, new HostOpError(504, "host_timeout", `${label} did not answer ${op} in time`)), timeoutMs);
   // A deadline, like the ping and offline timers: never what keeps the server running.
   timer.unref?.();
+  // A slow op warns once, well before its deadline, so the next timeout is diagnosable from the log alone; the
+  // warning changes nothing about the op. Ops whose deadline is shorter than the warning never warn.
+  const startedAt = Date.now();
+  const warnTimer = timeoutMs > linkTimings.slowOpWarnMs ? setTimeout(() => {
+    console.warn(`[omp-web] ${label} has not answered ${op} after ${Date.now() - startedAt}ms`);
+  }, linkTimings.slowOpWarnMs) : undefined;
+  warnTimer?.unref?.();
   // Accept runs synchronously while applying `res`, before following stdout in the same frame.
   const pending: PendingOp = { op, resolve: (value) => {
     try { resolve(accept ? accept(value) : value); } catch (error) { reject(error); }
-  }, reject, timer, blob: [], blobBytes: 0, ...(op === "open" ? { sessionId: typeof args.sessionId === "string" ? args.sessionId : null } : {}) };
+  }, reject, timer, warnTimer, blob: [], blobBytes: 0, ...(recoveryId ? { recoveryId } : {}), ...(op === "open" ? { sessionId: typeof args.sessionId === "string" ? args.sessionId : null } : {}) };
   link.pending.set(id, pending);
   try {
     sendDown(link, { type: "req", id, op, args }, id);
   } catch (error) {
     clearTimeout(timer);
+    if (warnTimer) clearTimeout(warnTimer);
     link.pending.delete(id);
     reject(error instanceof LinkLimitError ? new HostOpError(413, "host_request_too_large", `The request is too large for ${label}`) : error);
   }
@@ -1020,6 +1145,9 @@ function validResult(op: keyof SessionOps, result: unknown, args: unknown[]): bo
     // Media bytes only ever arrive through the blob leg.
     case "readMedia":
       return value instanceof Uint8Array;
+    case "searchSessions":
+      return isRecord(value) && Object.entries(value).every(([id, score]) =>
+        isValidSessionId(id) && typeof score === "number" && Number.isFinite(score));
     // Main uses these paths (spawn cwd, project keys): they must be strings.
     case "validateCwd":
       return isRecord(value) && typeof value.cwd === "string" && typeof value.projectRoot === "string" && (value.projectKey === undefined || typeof value.projectKey === "string");
@@ -1028,8 +1156,19 @@ function validResult(op: keyof SessionOps, result: unknown, args: unknown[]): bo
         && typeof value.baseCommit === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.baseCommit);
     case "exportSession":
       return isRecord(value) && typeof value.html === "string" && typeof value.fileName === "string";
-    case "readSession":
-      return isRecord(value) && isRecord(value.info) && isRecord(value.context);
+    case "readSession": {
+      const options = isRecord(args[1]) ? args[1] : {};
+      if (!isRecord(value) || !isRecord(value.info)) return false;
+      // A daemon that predates `?meta=1` ignores the option and answers the
+      // full transcript; the route derives the navigation shape from it.
+      if (isRecord(value.context)) return true;
+      if (options.meta !== true || value.context !== null) return false;
+      // Nothing to derive the navigation fields from: a null-context result
+      // must carry the tree, leaf and branch metadata itself (model may be null).
+      return Array.isArray(value.tree) && nullableString(value.leafId)
+        && (value.info.model === null || isRecord(value.info.model))
+        && typeof value.info.thinkingLevel === "string";
+    }
     case "readContext": {
       // The context route reads a different shape per mode.
       const options = isRecord(args[2]) ? args[2] : {};
@@ -1052,9 +1191,39 @@ function validResult(op: keyof SessionOps, result: unknown, args: unknown[]): bo
     // An unknown answer must not read as "fenced and stopped": the route drops its claim on `running: false`.
     case "restoreFence":
       return isRecord(value) && typeof value.instance === "string" && value.instance !== "" && typeof value.running === "boolean";
+    // Usage rows are stored as sent: every field must have its UsageRecord type.
+    case "listUsageTranscripts":
+      return isRecord(value) && Number.isSafeInteger(value.parserVersion) && Array.isArray(value.sessions)
+        && value.sessions.every((entry) => isRecord(entry) && usagePath(entry.session)
+          && Array.isArray(entry.transcripts) && entry.transcripts.every(usageStamp));
+    case "readUsageRecords":
+      return isRecord(value) && Array.isArray(value.files)
+        && value.files.every((file) => usageStamp(file) && Array.isArray(file.records) && file.records.every(usageRecord)
+          && (file.more === undefined || typeof file.more === "boolean"))
+        && Array.isArray(value.missing) && value.missing.every(usagePath);
     default:
       return true;
   }
+}
+
+const usagePath = (value: unknown) => typeof value === "string" && value !== "";
+const finiteNumber = (value: unknown) => typeof value === "number" && Number.isFinite(value);
+const COST_QUALITY_TIERS: readonly unknown[] = ["provider_reported", "model_priced", "unpriced"] satisfies CostQualityTier[];
+
+function usageStamp(value: unknown): boolean {
+  return isRecord(value) && usagePath(value.path) && finiteNumber(value.mtimeMs)
+    && typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0;
+}
+
+function usageRecord(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const { sessionId, sessionCwd, provider, model, costQuality, entryId, subagentFile } = value;
+  return [sessionId, sessionCwd, provider, model].every((field) => typeof field === "string")
+    && (["timestamp", "input", "output", "reasoning", "cacheRead", "cacheWrite", "totalTokens", "cost", "cacheSavings", "sessionStarted"] as const)
+      .every((field) => finiteNumber(value[field]))
+    // The limits the host's own parser keeps: a report sums these over every stored row.
+    && hasPlausibleNumbers(value as unknown as UsageRecord)
+    && COST_QUALITY_TIERS.includes(costQuality) && optionalString(entryId) && optionalString(subagentFile);
 }
 
 /** Paths belong to the daemon's OS, which need not be the web server's OS. */
@@ -1071,14 +1240,17 @@ const nullableString = (value: unknown) => value === null || typeof value === "s
 /** A daemon's session-list entry reduced to SessionInfo's fields; null when one has the wrong type. */
 function sessionEntry(value: unknown): SessionInfo | null {
   if (!isRecord(value)) return null;
-  const { path, id, cwd, name, created, modified, lastMessageAt, messageCount, firstMessage, parentSessionId, projectRoot, projectKey, worktreeBranch } = value;
+  const { path, id, cwd, name, created, modified, lastMessageAt, messageCount, firstMessage, parentSessionId, projectRoot, projectKey, worktreeBranch, scheduledPrompt } = value;
   if (
     typeof path !== "string" || typeof id !== "string" || !isValidSessionId(id) || typeof cwd !== "string"
     || typeof created !== "string" || typeof modified !== "string" || typeof firstMessage !== "string"
     || typeof messageCount !== "number" || !Number.isFinite(messageCount)
     || ![name, lastMessageAt, parentSessionId, projectRoot, projectKey, worktreeBranch].every(optionalString)
   ) return null;
-  return { path, id, cwd, name, created, modified, lastMessageAt, messageCount, firstMessage, parentSessionId, projectRoot, projectKey, worktreeBranch } as SessionInfo;
+  const scheduled = isRecord(scheduledPrompt) && typeof scheduledPrompt.dueAt === "number" && Number.isFinite(scheduledPrompt.dueAt) && typeof scheduledPrompt.usageReset === "boolean"
+    ? { scheduledPrompt: { dueAt: scheduledPrompt.dueAt, usageReset: scheduledPrompt.usageReset } }
+    : {};
+  return { path, id, cwd, name, created, modified, lastMessageAt, messageCount, firstMessage, parentSessionId, projectRoot, projectKey, worktreeBranch, ...scheduled } as SessionInfo;
 }
 
 /** A daemon's project-registry entry reduced to its known fields; null when one has the wrong type. */
@@ -1116,6 +1288,7 @@ const ORPHAN_SENSITIVE_OPS: Partial<Record<keyof SessionOps, true>> = { archiveS
 
 /** A clone/fetch may outlast ordinary operations, but preparation still has a bounded deadline. */
 const POOL_PREPARE_TIMEOUT_MS = 10 * 60_000;
+const SESSION_SEARCH_TIMEOUT_MS = 5_000;
 
 function remoteSessionOps(hostId: string): SessionOps {
   const ops: Record<string, (...args: unknown[]) => Promise<unknown>> = {};
@@ -1125,8 +1298,9 @@ function remoteSessionOps(hostId: string): SessionOps {
         return { ok: false, status: 400, code: "invalid_hash", error: "Invalid media hash" };
       }
       if (ORPHAN_SENSITIVE_OPS[op]) await orphanExit(hostId, String(args[0]));
-      const result = await request(hostId, op, Object.fromEntries(params.map((name, i) => [name, args[i]])),
-        op === "preparePoolProject" ? POOL_PREPARE_TIMEOUT_MS : linkTimings.opTimeoutMs);
+      const timeout = op === "preparePoolProject" ? POOL_PREPARE_TIMEOUT_MS
+        : op === "searchSessions" ? SESSION_SEARCH_TIMEOUT_MS : linkTimings.opTimeoutMs;
+      const result = await request(hostId, op, Object.fromEntries(params.map((name, i) => [name, args[i]])), timeout);
       if (op === "listSessionIdsForRestore") {
         if (Array.isArray(result) && result.every((id) => typeof id === "string" && id.length > 0)) return result;
         throw new HostOpError(502, "host_bad_result", `${labelOf(hostId)} sent an incomplete active-session inventory`);
@@ -1149,7 +1323,7 @@ function remoteWorkspaceOps(hostId: string): WorkspaceOps {
       if (link.socket && !link.workspaceOps?.has(op)) {
         throw new HostOpError(501, "workspace_unsupported", `Update or restart the ompweb host daemon on ${labelOf(hostId)} to use workspace files`);
       }
-      const result = await request(hostId, op, Object.fromEntries(params.map((name, i) => [name, args[i]])), op === "publishUpload" ? UPLOAD_ATTACH_TIMEOUT_MS : linkTimings.opTimeoutMs);
+      const result = await request(hostId, op, Object.fromEntries(params.map((name, i) => [name, args[i]])), op === "publishUpload" ? UPLOAD_ATTACH_TIMEOUT_MS : op === "updateBranch" ? BRANCH_UPDATE_TIMEOUT_MS : linkTimings.opTimeoutMs);
       if (!validWorkspaceResult(op, result)) throw new HostOpError(502, "host_bad_result", `${labelOf(hostId)} sent an invalid ${op} result`);
       return result;
     };
@@ -1335,6 +1509,8 @@ export class RemoteRpcTransport implements RpcTransport {
         if (value.streaming) this.deliverLine(value.streaming);
       });
     } catch (error) {
+      // A redial's hello reattaches this channel and retries its snapshot.
+      if (error instanceof HostOpError && error.code === "host_offline") return;
       this.close();
       console.warn(`[omp-web] closed shared channel ${this.ch}: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -1553,6 +1729,16 @@ export function getHost(id: string): Host | null {
 
 const updateCompatibility = () => ({ min: MIN_LINK_PROTOCOL_VERSION, max: LINK_PROTOCOL_VERSION });
 
+async function requestHostUpdate(id: string, op: "checkUpdates" | "updateSoftware", args: Record<string, unknown>): Promise<unknown> {
+  if (!getMaintenanceHost(id)) return request(id, op, args);
+  try {
+    return await requestMaintenance(id, op, args);
+  } catch (error) {
+    if (error instanceof MaintenanceError) throw new HostOpError(error.status, error.code, error.message);
+    throw error;
+  }
+}
+
 function requireUpdateHost(id: string): void {
   if (!getHost(id)) throw new HostOpError(404, "host_not_found", "Unknown host");
   if (isUpdateDisabled()) throw new HostOpError(403, "updates_disabled", "Updates are disabled on this web server");
@@ -1561,44 +1747,223 @@ function requireUpdateHost(id: string): void {
 function softwareUpdate(value: unknown): value is HostSoftwareUpdate & Record<string, unknown> {
   return isRecord(value) && nullableString(value.currentVersion) && nullableString(value.availableVersion)
     && typeof value.updateAvailable === "boolean" && typeof value.canUpdate === "boolean"
+    && (value.canForceUpdate === undefined || typeof value.canForceUpdate === "boolean")
+    && (value.supportsReleasePin === undefined || typeof value.supportsReleasePin === "boolean")
+    && (value.supportsTwoPhaseUpdate === undefined || typeof value.supportsTwoPhaseUpdate === "boolean")
+    && (value.forceMethod === undefined || value.forceMethod === "native" || value.forceMethod === "recovery")
     && nullableString(value.blockedReason) && typeof value.updateCommand === "string";
+}
+
+/** What a daemon that declares the runner channel reports for omp; anything else it sends is dropped. */
+function ompRunnerUpdate(value: Record<string, unknown>): HostOmpUpdate {
+  const blockers = value.blockers as Record<string, unknown>[] | undefined;
+  const operation = value.operation;
+  if (!nullableString(value.currentVersion) || !nullableString(value.availableVersion) || typeof value.updateAvailable !== "boolean" || typeof value.canUpdate !== "boolean" || !nullableString(value.blockedReason)
+    || !(blockers === undefined || Array.isArray(blockers) && blockers.every((blocker) => isRecord(blocker) && typeof blocker.code === "string" && typeof blocker.message === "string" && typeof blocker.forceable === "boolean"))
+    || !(operation === undefined || operation === null || updateOperation(operation))) {
+    throw new HostOpError(502, "host_bad_result", "The host returned an invalid update status");
+  }
+  return {
+    currentVersion: value.currentVersion, availableVersion: value.availableVersion, updateAvailable: value.updateAvailable, canUpdate: value.canUpdate, blockedReason: value.blockedReason, runnerChannel: true,
+    ...(blockers ? { blockers: blockers.map(({ code, message, forceable }) => ({ code, message, forceable }) as HostUpdateBlocker) } : {}),
+    ...(operation === undefined ? {} : { operation }),
+  };
 }
 
 function updateOperation(value: unknown): value is HostUpdateOperation {
   return isRecord(value) && typeof value.id === "string" && value.id.length > 0 && value.id.length <= 128
     && (value.target === "ompweb" || value.target === "omp") && typeof value.version === "string"
     && ["running", "succeeded", "failed"].includes(String(value.state))
-    && (value.error === undefined || typeof value.error === "string");
+    && (value.error === undefined || typeof value.error === "string")
+    && (value.prepared === undefined || value.prepared === true);
+}
+
+export interface HostUpgradeInventory {
+  host: HostRow;
+  sessionProcesses: number | null;
+  activeTurns: number | null;
+  sessionIds: string[];
+  maintenance: boolean;
+}
+
+/** Inventory stays on the maintenance plane; legacy metadata is never adopted as application sessions. */
+export async function getHostUpgradeInventory(recoveryOperations: string[] = []): Promise<HostUpgradeInventory[]> {
+  return Promise.all(hostsSnapshot().hosts.map(async (host) => {
+    const link = hub().links.get(host.id);
+    const ownedRecovery = link?.recoveryInventory?.filter((channel) => channel.creationId && recoveryOperations.includes(channel.creationId)) ?? [];
+    const maintenance = getMaintenanceHost(host.id);
+    if (maintenance) {
+      const status = await requestMaintenance(host.id, "status", {});
+      if (!isRecord(status) || !Number.isSafeInteger(status.sessionProcesses) || Number(status.sessionProcesses) < 0
+        || !Number.isSafeInteger(status.activeTurns) || Number(status.activeTurns) < 0 || !Array.isArray(status.sessions)) {
+        throw new HostOpError(502, "host_bad_result", `${host.label || host.id} returned invalid maintenance inventory`);
+      }
+      const sessionIds: string[] = [];
+      const recoveryIds = ownedRecovery.map((channel) => channel.sessionId);
+      let excluded = 0;
+      for (const session of status.sessions) {
+        if (!isRecord(session) || !(session.id === null || typeof session.id === "string")) throw new HostOpError(502, "host_bad_result", "A host returned invalid session inventory");
+        const own = recoveryIds.indexOf(session.id);
+        if (own !== -1) { recoveryIds.splice(own, 1); excluded++; continue; }
+        if (typeof session.id === "string") sessionIds.push(session.id);
+      }
+      return { host, maintenance: true, sessionProcesses: Number(status.sessionProcesses) - excluded, activeTurns: Number(status.activeTurns), sessionIds: sessionIds.sort() };
+    }
+    const sessions = link?.socket ? link.recoveryInventory?.filter((channel) => !ownedRecovery.includes(channel)) : undefined;
+    return {
+      host, maintenance: false, sessionProcesses: sessions?.length ?? null, activeTurns: null,
+      sessionIds: sessions?.flatMap((session) => session.sessionId ? [session.sessionId] : []).sort() ?? [],
+    };
+  }));
 }
 
 /** Every machine, including this one, checks on its daemon. Never fall back to the web server's installation. */
-export async function getHostSoftwareUpdates(id: string, force = false): Promise<HostUpdateInfo> {
+export async function getHostSoftwareUpdates(id: string, force = false, compatibility: HostUpdateCompatibility = updateCompatibility(), releasePin?: ApprovedReleasePin, requireTwoPhase = false): Promise<HostUpdateInfo> {
   requireUpdateHost(id);
-  const result = await request(id, "checkUpdates", { compatibility: updateCompatibility(), force });
+  if (releasePin) releasePin = validateApprovedReleasePin(releasePin);
+  const current = updateCompatibility();
+  const targetCompatibility = compatibility.min === current.min && compatibility.max === current.max ? {} : { targetCompatibility: compatibility };
+  const result = await requestHostUpdate(id, "checkUpdates", { compatibility: current, force, ...targetCompatibility, ...(releasePin ? { releasePin } : {}) });
   if (!isRecord(result) || !softwareUpdate(result.ompweb) || !isRecord(result.omp) || !nullableString(result.omp.currentVersion)
     || !["npm", "bun", "binary"].includes(String(result.ompweb.installMethod))
     || !(result.ompweb.protocolVersion === null || (Number.isSafeInteger(result.ompweb.protocolVersion) && Number(result.ompweb.protocolVersion) > 0))
     || !(result.operation === null || updateOperation(result.operation))) {
     throw new HostOpError(502, "host_bad_result", "The host returned an invalid update status");
   }
-  // A daemon from before omp updated with ompweb reports a full update status for omp: keep only its version.
-  const info = { ...result, omp: { currentVersion: result.omp.currentVersion } } as unknown as HostUpdateInfo;
+  // A daemon that predates the runner channel reports only the omp version (and one older still reports a full update status for omp, which it ran as `omp update`): keep just the version unless the daemon declares the runner channel.
+  const omp = result.omp.runnerChannel === true ? ompRunnerUpdate(result.omp) : { currentVersion: result.omp.currentVersion };
+  const info = { ...result, omp } as unknown as HostUpdateInfo;
   const protocol = info.ompweb.protocolVersion;
-  if (info.ompweb.updateAvailable && (protocol === null || protocol < MIN_LINK_PROTOCOL_VERSION || protocol > LINK_PROTOCOL_VERSION)) {
-    return { ...info, ompweb: { ...info.ompweb, canUpdate: false, blockedReason: protocol === null
+  if ((!releasePin || info.ompweb.supportsReleasePin === true) && info.ompweb.updateAvailable && (protocol === null || protocol < compatibility.min || protocol > compatibility.max)) {
+    return { ...info, ompweb: { ...info.ompweb, canUpdate: false, canForceUpdate: false, blockedReason: protocol === null
       ? "The target release's link protocol could not be verified. Update is blocked."
-      : `Update ompweb on this server first: this host update uses link protocol v${protocol}; the server supports v${MIN_LINK_PROTOCOL_VERSION}–v${LINK_PROTOCOL_VERSION}.` } };
+      : `Update ompweb on this server first: this host update uses link protocol v${protocol}; the server supports v${compatibility.min}–v${compatibility.max}.` } };
+  }
+  const recovery = observeLegacyUpgrade(id, info);
+  if (recovery && (recovery.state === "running" || info.operation?.id === recovery.id || !info.operation)) info.operation = recovery;
+  const activeRecovery = linkFor(id).recovery;
+  if (activeRecovery?.phase && info.operation?.id === activeRecovery.id && info.operation.state !== "running") {
+    activeRecovery.phase = undefined;
+    void request(id, "close", { ch: activeRecovery.channel }, linkTimings.opTimeoutMs, undefined, activeRecovery.id)
+      .catch(() => {}).finally(() => { if (linkFor(id).recovery === activeRecovery) linkFor(id).recovery = undefined; });
+  }
+  // Old daemons have no force contract. Only explicitly approved recovery may use their execution channel.
+  if (id === LOCAL_HOST_ID && info.ompweb.canForceUpdate === undefined && !info.operation) info.operation = getHostUpdateOperation(); // an old daemon cannot report the recovery that is replacing it
+  if (info.ompweb.canForceUpdate === undefined && info.ompweb.updateAvailable && info.operation?.state !== "running") {
+    if (id === LOCAL_HOST_ID) {
+      // This machine's daemon is recovered through its private control endpoint, never through its runner or a downloaded helper.
+      try {
+        await checkHostRecovery({ version: releasePin?.version ?? info.ompweb.availableVersion ?? "", compatibility });
+        info.ompweb.canForceUpdate = true;
+        info.ompweb.forceMethod = "recovery";
+      } catch (error) {
+        info.ompweb.canForceUpdate = false;
+        if (!info.ompweb.canUpdate && error instanceof Error) info.ompweb.blockedReason = error.message;
+      }
+    } else {
+      const link = linkFor(id);
+      if (link.socket && link.recoveryHome && ["linux", "darwin", "win32"].includes(link.platform || "")) {
+        try {
+          const helper = await recoveryHelperRelease();
+          info.ompweb.canForceUpdate = helper.assets.some((asset) => asset.name.startsWith(`ompweb-${link.platform === "win32" ? "windows" : link.platform}-`));
+          info.ompweb.forceMethod = "recovery";
+        } catch { info.ompweb.canForceUpdate = false; }
+      }
+    }
+  }
+  if (releasePin && (info.ompweb.supportsReleasePin !== true || requireTwoPhase && info.ompweb.supportsTwoPhaseUpdate !== true) && info.ompweb.updateAvailable && info.operation?.state !== "running") {
+    const candidate = info.ompweb;
+    const prohibited = candidate.blockers?.some((blocker) => !blocker.forceable);
+    const eligible = !prohibited && (candidate.canUpdate || candidate.canForceUpdate);
+    candidate.canUpdate = false;
+    candidate.canForceUpdate = false;
+    candidate.blockedReason ||= "This host cannot enforce approved release pins; explicit forced recovery is required";
+    if (eligible) {
+      if (id === LOCAL_HOST_ID) {
+        try {
+          await checkHostRecovery({ version: releasePin.version, compatibility });
+          candidate.canForceUpdate = true;
+        } catch (error) { candidate.blockedReason = error instanceof Error ? error.message : "Pinned recovery is unavailable"; }
+      } else {
+        const link = linkFor(id);
+        if (link.socket && link.recoveryHome && (link.platform === "win32" ? win32.isAbsolute(link.recoveryHome) : posix.isAbsolute(link.recoveryHome)) && ["linux", "darwin", "win32"].includes(link.platform || "")) {
+          try {
+            const helper = await recoveryHelperRelease();
+            candidate.canForceUpdate = helper.assets.some((asset) => asset.name.startsWith(`ompweb-${link.platform === "win32" ? "windows" : link.platform}-`));
+          } catch { /* No verified helper means no pinned recovery. */ }
+        }
+      }
+      if (candidate.canForceUpdate) candidate.forceMethod = "recovery";
+    }
   }
   return info;
 }
 
-export async function updateHostSoftware(id: string, target: HostUpdateTarget, version: string): Promise<{ accepted: true; operation: HostUpdateOperation }> {
-  const checked = await getHostSoftwareUpdates(id, true);
-  const candidate = checked[target];
-  if (!candidate.updateAvailable || !candidate.canUpdate || candidate.availableVersion !== version) {
-    throw new HostOpError(409, "host_update_blocked", candidate.blockedReason ?? "The available version changed; check for updates again");
+export async function updateHostSoftware(id: string, target: HostUpdateTarget, version: string, options: { force?: boolean; compatibility?: HostUpdateCompatibility; operationId?: string; releasePin?: ApprovedReleasePin; requireReleasePin?: boolean; phase?: "prepare" | "commit" | "cancel" } = {}): Promise<{ accepted: true; operation: HostUpdateOperation }> {
+  const compatibility = options.compatibility ?? updateCompatibility();
+  if (options.requireReleasePin && !options.releasePin) throw new HostOpError(400, "invalid_request", "Missing approved release pin");
+  if (options.releasePin) options.releasePin = validateApprovedReleasePin(options.releasePin, version);
+  if (options.phase !== undefined && (!["prepare", "commit", "cancel"].includes(options.phase) || !options.operationId || !options.releasePin || !options.requireReleasePin)) throw new HostOpError(400, "invalid_request", "Coordinated phases require an operation identity and approved artifacts");
+  const checked = await getHostSoftwareUpdates(id, true, compatibility, options.releasePin, options.phase !== undefined);
+  const matching = options.operationId && checked.operation?.id === options.operationId && checked.operation.target === target && checked.operation.version === version;
+  if (!options.phase && !options.releasePin && matching) {
+    return { accepted: true, operation: checked.operation! };
   }
-  const result = await request(id, "updateSoftware", { target, version, compatibility: updateCompatibility() });
+  const candidate = checked[target];
+  const link = linkFor(id);
+  // This machine's old daemon is updated only by recovery, which Force confirms. A linked host's old daemon still updates
+  // itself for a normal update: the recovery helper its Force uses is offered beside that, not instead of it.
+  const recovery = candidate.forceMethod === "recovery" && (options.force === true || id === LOCAL_HOST_ID) || options.phase !== undefined && candidate.supportsTwoPhaseUpdate !== true;
+  const pinnedRecovery = options.releasePin !== undefined && recovery;
+  if (!matching && (!candidate.updateAvailable || !(options.force ? candidate.canForceUpdate || candidate.canUpdate : candidate.canUpdate) || candidate.availableVersion !== version && !pinnedRecovery)) {
+    // An omp update names its blocker (ompweb_update_active, omp_install_active...) for a caller that must not read English.
+    throw new HostOpError(409, target === "omp" ? candidate.blockers?.[0]?.code ?? "host_update_blocked" : "host_update_blocked", candidate.blockedReason ?? "The available version changed; check for updates again");
+  }
+  if (recovery && !options.force) throw new HostOpError(409, "host_update_blocked", "This host requires explicitly approved recovery");
+  if (options.force && recovery && id === LOCAL_HOST_ID) {
+    try { return await startHostRecovery({ operationId: options.operationId ?? randomUUID(), version, compatibility, force: true, releasePin: options.releasePin, requireReleasePin: options.requireReleasePin, phase: options.phase }); }
+    catch (error) { throw error instanceof HostRecoveryRefusal ? new HostOpError(error.httpStatus, error.code, error.message) : error; }
+  }
+  if (options.force && recovery) {
+    return startLegacyUpgrade({
+      hostId: id, version, compatibility, platform: link.platform || "",
+      operationId: options.operationId,
+      releasePin: options.releasePin, requireReleasePin: options.requireReleasePin,
+      phase: options.phase,
+      transport: {
+        async open(operationId) {
+          const home = link.recoveryHome;
+          if (!home || !(link.platform === "win32" ? win32.isAbsolute(home) : posix.isAbsolute(home))) throw new HostOpError(409, "recovery_unavailable", "The host did not advertise a usable recovery directory");
+          if (link.recovery?.id === operationId && link.recovery.channel) {
+            link.recovery.phase = options.phase;
+            link.recovery.requestId = options.phase === "commit" ? "2" : options.phase === "cancel" ? "3" : "1";
+            return link.recovery.channel;
+          }
+          link.recovery = { id: operationId, lines: new Set(), phase: options.phase,
+            requestId: options.phase === "commit" ? "2" : options.phase === "cancel" ? "3" : "1" };
+          const result = await request(id, "open", { sessionId: null, ...(options.phase ? { preparing: true } : {}), launch: {
+            creationId: operationId, cwd: home, recordedCwd: null, sessionFile: "", toolNames: [], advisor: false,
+          } }, LINK_LIMITS.channelReadyMs + linkTimings.opTimeoutMs, undefined, operationId);
+          if (!isOpenResult(result)) throw new HostOpError(502, "host_bad_result", "The host returned an invalid recovery channel");
+          link.recovery.channel = result.ch;
+          return result.ch;
+        },
+        send(channel, lines) {
+          if (link.recovery?.channel !== channel) throw new HostOpError(409, "recovery_changed", "The recovery channel changed before bootstrap");
+          link.recovery.lines = new Set(lines);
+          for (const line of lines) sendDown(link, { type: "stdin", ch: channel, line }, channel);
+        },
+      },
+    });
+  }
+  const current = updateCompatibility();
+  const result = await requestHostUpdate(id, "updateSoftware", {
+    target, version, compatibility: current,
+    ...(compatibility.min !== current.min || compatibility.max !== current.max ? { targetCompatibility: compatibility } : {}),
+    ...(options.force ? { force: true } : {}), ...(options.operationId ? { operationId: options.operationId } : {}),
+    ...(options.releasePin ? { releasePin: options.releasePin, requireReleasePin: true } : {}),
+    ...(options.phase ? { phase: options.phase } : {}),
+  });
   if (!isRecord(result) || result.accepted !== true || !updateOperation(result.operation)
     || result.operation.target !== target || result.operation.version !== version) {
     throw new HostOpError(502, "host_bad_result", "The host returned an invalid update operation");
@@ -1612,6 +1977,9 @@ export interface LinkedHostRow {
   status: HostStatus;
   ompVersion: string | null;
   ompwebVersion?: string | null;
+  /** A connected maintenance API or legacy shim can update an incompatible application peer. */
+  upgradeOnly?: boolean;
+  apiVersion?: number;
   platform: string | null;
   lastSeenAt: string | null;
   allowAgentStart: boolean;
@@ -1625,20 +1993,31 @@ export interface LinkedHostRow {
   clusterConfig?: ConfigState & { owned: boolean; current: boolean };
 }
 
+function hostConnectionFields(link: Link | undefined, maintenance: MaintenanceHello | null): Pick<LinkedHostRow, "status" | "upgradeOnly" | "apiVersion"> {
+  const applicationUp = !!link?.socket && isLinkUp(link.status);
+  const mismatch = !!maintenance && (maintenance.protocolVersion < MIN_LINK_PROTOCOL_VERSION || maintenance.protocolVersion > LINK_PROTOCOL_VERSION);
+  return {
+    status: maintenance && !applicationUp ? mismatch ? "needs-upgrade" : "offline" : link?.status ?? "offline",
+    ...(!applicationUp && ((link?.socket && upgradeOnly(link)) || mismatch) ? { upgradeOnly: true } : {}),
+    ...(maintenance ? { apiVersion: maintenance.apiVersion } : {}),
+  };
+}
+
 export function listHosts(): LinkedHostRow[] {
   return loadHosts().filter((record) => record.id !== LOCAL_HOST_ID).map((record) => {
     const link = hub().links.get(record.id);
+    const maintenance = getMaintenanceHost(record.id);
     return {
       id: record.id,
       label: record.label,
-      status: link?.status ?? "offline",
-      ompVersion: link?.ompVersion ?? null,
-      ompwebVersion: link?.ompwebVersion ?? null,
-      platform: link?.platform ?? null,
+      ...hostConnectionFields(link, maintenance),
+      ompVersion: maintenance?.ompVersion ?? link?.ompVersion ?? null,
+      ompwebVersion: maintenance?.ompwebVersion ?? link?.ompwebVersion ?? null,
+      platform: maintenance?.platform ?? link?.platform ?? null,
       lastSeenAt: link?.lastSeenAt ?? record.lastSeenAt,
       allowAgentStart: record.allowAgentStart,
       shareCredentials: record.shareCredentials,
-      hostVersion: link?.hostVersion ?? null,
+      hostVersion: link?.hostVersion ?? maintenance?.protocolVersion ?? null,
       serverVersion: LINK_PROTOCOL_VERSION,
       workspaceOps: [...(link?.workspaceOps ?? [])],
       ...(link?.configState ? { clusterConfig: { ...link.configState, owned: link.configOwned, current: configCurrent(link) } } : {}),
@@ -1679,7 +2058,9 @@ export async function masterConfigVersion(): Promise<string> {
 
 const CLUSTER_CONFIG_OP_MS = 60_000;
 
-/** `clusterConfig` on a host's daemon (v10), waiting at most 60 s; the state it answers is kept like a `config_state` report. */
+/** `clusterConfig` on a host's daemon (v10), waiting at most 60 s. The state it answers is kept only while the link has
+ * sent no `config_state` since it came up: the daemon reports each change at once, ahead of its sequenced answer, so a
+ * report that arrived first may already be newer (the plugin step finishing) and an answer must not take it back. */
 export async function clusterConfigOp(hostId: string, args: { action: "apply"; version: string } | { action: "restore" }): Promise<{ state: ConfigState; owned: boolean }> {
   const link = linkFor(hostId);
   link.configOps += 1;
@@ -1696,7 +2077,7 @@ export async function clusterConfigOp(hostId: string, args: { action: "apply"; v
   } catch {
     throw new HostOpError(502, "host_bad_result", `${labelOf(hostId)} sent an invalid clusterConfig result`);
   }
-  noteConfigState(link, state, result.owned);
+  if (!link.configReported) noteConfigState(link, state, result.owned);
   return { state, owned: result.owned };
 }
 
@@ -1754,6 +2135,8 @@ export interface LocalHostRow {
   status: HostStatus;
   ompVersion: string | null;
   ompwebVersion?: string | null;
+  upgradeOnly?: boolean;
+  apiVersion?: number;
   platform: string | null;
   lastSeenAt: null;
   hostVersion: number | null;
@@ -1772,15 +2155,16 @@ export type HostRow = LocalHostRow | LinkedHostRow;
  * the members cannot get this machine's configuration. */
 export function hostsSnapshot(): { hosts: HostRow[]; pools?: HostPool[]; masterConfigError?: MasterConfigError } {
   const link = hub().links.get(LOCAL_HOST_ID);
+  const maintenance = getMaintenanceHost(LOCAL_HOST_ID);
   const local: LocalHostRow = {
     id: "local",
     label: customLocalLabel(),
-    status: link?.status ?? "offline",
-    ompVersion: link?.ompVersion ?? null,
-    ompwebVersion: link?.ompwebVersion ?? null,
-    platform: link?.platform ?? null,
+    ...hostConnectionFields(link, maintenance),
+    ompVersion: maintenance?.ompVersion ?? link?.ompVersion ?? null,
+    ompwebVersion: maintenance?.ompwebVersion ?? link?.ompwebVersion ?? null,
+    platform: maintenance?.platform ?? link?.platform ?? null,
     lastSeenAt: null,
-    hostVersion: link?.hostVersion ?? null,
+    hostVersion: link?.hostVersion ?? maintenance?.protocolVersion ?? null,
     serverVersion: LINK_PROTOCOL_VERSION,
     workspaceOps: [...(link?.workspaceOps ?? [])],
     serverPlatform: process.platform,
@@ -1807,9 +2191,29 @@ export function lastUplinkAt(hostId: string): number | null {
   return lastSeenAt ? Date.parse(lastSeenAt) : null;
 }
 
+export interface HostResourcesRow { id: string; label: string; status: HostStatus; resources: HostResources | null; ageMs: number | null }
+
+export function hostResources(): HostResourcesRow[] {
+  const now = performance.now();
+  return hostsSnapshot().hosts.map((host) => {
+    const report = hub().links.get(host.id)?.resources;
+    const ageMs = report ? Math.round(now - report.receivedAt) : null;
+    const fresh = report && ageMs !== null && ageMs < 60_000;
+    return { id: host.id, label: host.label, status: host.status, resources: fresh ? report.sample : null, ageMs: fresh ? ageMs : null };
+  });
+}
+
 /** Link telemetry is internal scheduling state; reading it never creates a link or broadcasts a change. */
 export function getHostCapacity(hostId: string): CapacitySnapshot | null {
   return hub().links.get(hostId)?.capacity ?? null;
+}
+
+/** Queued plus unacknowledged downlink bytes on `hostId`'s link, or null
+ * when it has no link. Tests use it to place a backlog exactly on the cap. */
+export function getHostDownlinkBacklog(hostId: string): { queuedBytes: number; outboxBytes: number } | null {
+  const link = hub().links.get(hostId);
+  if (!link) return null;
+  return { queuedBytes: link.sender.queuedBytes, outboxBytes: link.outboxBytes };
 }
 
 export function getHostLinkProtocol(hostId: string): number | null {
@@ -1831,8 +2235,10 @@ export function getHostOmpVersion(hostId: string): string | null {
 export function onHostsChange(listener: () => void): () => void {
   const listeners = hub().changeListeners;
   listeners.add(listener);
+  const detachMaintenance = onMaintenanceChange(listener);
   return () => {
     listeners.delete(listener);
+    detachMaintenance();
   };
 }
 
@@ -1925,7 +2331,7 @@ export function setHostUploadRetention(hostId: string, days: number | null): Pro
 /** Queue upload bytes (at most pieceBytes) for `hostId`'s daemon, fair with its other traffic; false when it has no socket. */
 export function sendUploadFrame(hostId: string, id: string, bytes: Uint8Array): boolean {
   const link = hub().links.get(hostId);
-  if (!link?.socket || hub().frozen) return false;
+  if (!link?.socket || hub().frozen || upgradeOnly(link)) return false;
   link.sender.push(`up:${id}`, { id, blob: bytes });
   flush(link);
   return true;
@@ -1947,6 +2353,7 @@ export function onUploadEvent(listener: (hostId: string, ack: UploadAck | null) 
 
 /** End a host's link now (revoke). Its daemon gets 401 when it redials and stops its children. */
 export function closeHostLink(id: string): void {
+  closeMaintenanceHost(id);
   const link = hub().links.get(id);
   if (!link) return;
   hub().links.delete(id);

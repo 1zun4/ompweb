@@ -6,11 +6,14 @@ import { isValidSessionId } from "../session-file-references-core";
 import { UPLOAD_ID_RE } from "../upload-limits";
 import type { SessionOps } from "./session-ops";
 import type { HostCapacity } from "./capacity";
+import { MAX_HOST_DISKS, type HostResources } from "./resource-types";
 import type { ConfigState } from "./daemon-cluster-config";
 import type { SpawnRequest } from "./host";
 import { isWorkspaceOp, WORKSPACE_OP_PARAMS } from "../workspace-types";
 import type { WorkspaceFileEvent } from "../workspace-types";
 
+/** Application Protocol v12 uses maintenance API v1 on a separate authenticated connection.
+ * v10/v11 application links are accepted only by the upgrade shim, never by the session runtime. */
 /** 11: the same wire as 10, renumbered: prerelease daemons already sent 10 with omp RPC channel lines, which this
  * server cannot read. 10: channel stdin/stdout lines are the runner's `{t}` frames (`cmd`/`res`/`hello`/…), no longer omp RPC frames;
  * `open.launch.configVersion`, the `config_state` report and the `clusterConfig` op.
@@ -21,10 +24,9 @@ import type { WorkspaceFileEvent } from "../workspace-types";
  * (docs/specs/2026-10-31-websocket-link-design.md, D7). 4: the link is one WebSocket: text frames carry the messages,
  * binary frames large results, `ack` messages replace the ack header and the POST answer.
  * Rules for changing it: docs/specs/2026-10-28-remote-hosts-design.md, "Protocol versions and compatibility". */
-export const LINK_PROTOCOL_VERSION = 11;
-/** The oldest daemon protocol the server still links (older ones get close 4426). Dropping one is an explicit decision:
- * 11 dropped all older ones, whose channel lines mean (or, for prerelease 10, may mean) omp RPC frames. */
-export const MIN_LINK_PROTOCOL_VERSION = 11;
+export const LINK_PROTOCOL_VERSION = 12;
+/** Oldest full application protocol; the v10/v11 update-only shim is outside this range. */
+export const MIN_LINK_PROTOCOL_VERSION = 12;
 /** A configuration version: the manifest's SHA-256, in lowercase hex. */
 export const CONFIG_VERSION_RE = /^[0-9a-f]{64}$/;
 /** Safe identity shared by spawn requests and reconnect channel metadata. */
@@ -46,6 +48,13 @@ export const LINK_LIMITS = {
    * link's server side uses it as a cap: its window follows the link below it (lib/browser-link.ts `measure`). */
   unackedBytes: 2 * 256 * 1024,
   uplinkBytes: 16 * 1024 * 1024,
+  /** Per-link bound on queued plus unacknowledged downlink bytes (spec D6):
+   * a command that would take the backlog past this is rejected before it is
+   * recorded, so a slow daemon cannot grow the hub's retained backlog
+   * without bound. 4x maxLineBytes, so a max-size line is always admittable
+   * on an empty link; the same order as channelBufferBytes and the daemon's
+   * per-channel 32 MB resync cap. */
+  downlinkBacklogBytes: 32 * 1024 * 1024,
   blobBytes: 64 * 1024 * 1024,
   inlineResultBytes: 1024 * 1024,
   opTimeoutMs: 30_000,
@@ -85,6 +94,7 @@ export type HostUriScheme = { scheme: string; writable: boolean };
  * positional, so an omitted optional argument never turns into `null`. */
 export const SESSION_OP_PARAMS: { readonly [K in keyof SessionOps]: readonly string[] } = {
   listSessions: [],
+  searchSessions: ["query"],
   listSessionIdsForRestore: [],
   readSession: ["id", "options"],
   readContext: ["id", "leafId", "options"],
@@ -107,6 +117,8 @@ export const SESSION_OP_PARAMS: { readonly [K in keyof SessionOps]: readonly str
   hideProject: ["path"],
   validateCwd: ["path"],
   preparePoolProject: ["input"],
+  listUsageTranscripts: ["refresh"],
+  readUsageRecords: ["requests"],
 };
 
 /** Unknown additions are answered with 501; pool preparation needs a v8 peer. */
@@ -181,12 +193,16 @@ export type UpMessage =
   | { type: "resync"; seq: number; ch: string }
   | { type: "notifier"; seq: number; on: boolean }
   | { type: "sessions_changed"; seq: number }
+  /** The omp version found after the hello said none (the runner arrived or first answered later); a hub that predates
+   * it skips the type and keeps "omp not installed" until the next hello. */
+  | { type: "omp_version"; seq: number; ompVersion: string }
   | { type: "channels_changed"; seq: number; channels: HelloChannel[] }
   /** The daemon's link samples, at most LINK_LIMITS.statsSamples; a hub that predates it skips the type. Advisory: the
    * receiver keeps the valid ones and counts the rest in `invalid` (decodeUp only; a sender leaves it out). */
   | { type: "stats"; seq: number; samples: LinkStatSample[]; invalid?: number }
   /** v8: a fresh resource sample; unsequenced and never retained for replay. */
   | { type: "capacity"; sample: HostCapacity }
+  | { type: "resources"; sample: HostResources }
   /** v10: the daemon's cluster configuration state, at link up, on each change and after each host.json reload, and
    * whether the configuration it holds is this link's server's (`owned`); unsequenced and never retained for replay,
    * but the latest one that found the send window full goes once there is room. */
@@ -303,7 +319,7 @@ export function isHostOp(name: string): name is HostOpName {
 }
 
 const DOWN_TYPES: readonly string[] = ["welcome", "stdin", "kill", "interest", "host_tools", "req", "ping", "pong", "ack"];
-const UP_TYPES: readonly string[] = ["hello", "stdout", "stderr", "exit", "resync", "notifier", "sessions_changed", "channels_changed", "stats", "capacity", "config_state", "res", "upload_ack", "workspace_file", "ping", "pong", "ack"];
+const UP_TYPES: readonly string[] = ["hello", "stdout", "stderr", "exit", "resync", "notifier", "sessions_changed", "omp_version", "channels_changed", "stats", "capacity", "resources", "config_state", "res", "upload_ack", "workspace_file", "ping", "pong", "ack"];
 
 /** `otherDirection`: the types only the other direction decodes; one of those arrived on the wrong way. */
 function unknownMessage(o: Obj, otherDirection: readonly string[]): UnknownMessage {
@@ -436,6 +452,47 @@ function capacitySample(value: unknown): HostCapacity {
   return { effectiveCpus, load1, busyFraction, stealFraction, availableMemoryBytes, activeSessions };
 }
 
+function resourcesSample(value: unknown): HostResources {
+  if (!isObj(value)) fail("resources sample must be an object");
+  const number = (n: unknown, key: string): number => {
+    if (typeof n !== "number" || !Number.isFinite(n) || n < 0) fail(`${key} must be finite and non-negative`);
+    return n;
+  };
+  const count = (o: Obj, key: string): number => number(o[key], key);
+  const optionalCount = (key: string): number | null => value[key] === null ? null : count(value, key);
+  const text = (key: string): string => str(value, key).slice(0, 256);
+  const cpuPercent = optionalCount("cpuPercent");
+  if (cpuPercent !== null && cpuPercent > 100) fail("cpuPercent must be at most 100");
+  const load = value.loadAverage;
+  if (!Array.isArray(load) || load.length > 3) fail("loadAverage must be an array of at most 3");
+  const disks = value.disks;
+  if (!Array.isArray(disks) || disks.length > MAX_HOST_DISKS) fail(`disks must be an array of at most ${MAX_HOST_DISKS}`);
+  const memoryTotalBytes = count(value, "memoryTotalBytes");
+  return {
+    sampledAt: count(value, "sampledAt"),
+    hostname: text("hostname"),
+    platform: text("platform"),
+    arch: text("arch"),
+    release: text("release"),
+    uptimeSeconds: count(value, "uptimeSeconds"),
+    cpuModel: text("cpuModel"),
+    cpuCount: count(value, "cpuCount"),
+    cpuPercent,
+    loadAverage: load.map((n) => number(n, "loadAverage")),
+    memoryTotalBytes,
+    memoryAvailableBytes: Math.min(memoryTotalBytes, count(value, "memoryAvailableBytes")),
+    swapTotalBytes: optionalCount("swapTotalBytes"),
+    swapFreeBytes: optionalCount("swapFreeBytes"),
+    cgroupMemoryLimitBytes: optionalCount("cgroupMemoryLimitBytes"),
+    cgroupMemoryUsedBytes: optionalCount("cgroupMemoryUsedBytes"),
+    disks: disks.map((disk) => {
+      if (!isObj(disk)) fail("disk must be an object");
+      const totalBytes = count(disk, "totalBytes");
+      return { path: str(disk, "path").slice(0, 1024), totalBytes, availableBytes: Math.min(totalBytes, count(disk, "availableBytes")) };
+    }),
+  };
+}
+
 /** One sample's fixed fields, or null when one is missing or out of range. Extra fields are dropped. */
 function statSample(s: unknown): LinkStatSample | null {
   if (!isObj(s)) return null;
@@ -522,12 +579,16 @@ export function decodeUp(line: string): UpMessage | UnknownMessage {
       return { type: "notifier", seq: seqNum(o, "seq"), on: bool(o, "on") };
     case "sessions_changed":
       return { type: "sessions_changed", seq: seqNum(o, "seq") };
+    case "omp_version":
+      return { type: "omp_version", seq: seqNum(o, "seq"), ompVersion: str(o, "ompVersion") };
     case "channels_changed":
       return { type: "channels_changed", seq: seqNum(o, "seq"), channels: channels(o) };
     case "stats":
       return stats(o);
     case "capacity":
       return { type: "capacity", sample: capacitySample(o.sample) };
+    case "resources":
+      return { type: "resources", sample: resourcesSample(o.sample) };
     case "config_state":
       return { type: "config_state", state: decodeConfigState(o.state), owned: bool(o, "owned") };
     case "upload_ack": {

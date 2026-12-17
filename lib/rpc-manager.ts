@@ -7,36 +7,43 @@ import { applyMessageDelta, isDeltaUpdate, withStreamedArguments } from "./messa
 import { invalidateModelsCache } from "./models-cache";
 import { RpcCommandError, RpcCommandTimeoutError, RpcProcess, type RpcFrame } from "./omp/rpc-process";
 import type { RpcTransport } from "./omp/rpc-transport";
+import { SubagentStreamLimiter } from "./subagent-stream";
 import { cacheSessionPath } from "./session-reader";
 import { allowFileRoot } from "./file-access";
-import { loadWebServerSettings } from "./web-settings";
+import { loadWebServerSettings, readAgentMessagesUnaskedFromDisk } from "./web-settings";
 import {
   AGENT_TOOL_DEFINITIONS,
   AGENT_TOOL_NAMES,
   AgentToolGuard,
   executeAgentTool,
   type AgentToolContext,
-  type AgentToolDeliverInput,
   type AgentToolDeliverResult,
   type AgentToolSessionOps,
 } from "./agent-tools";
+import type { AgentToolHost } from "./agent-tool-hosts";
+import { createGithubToolOps, GITHUB_REPLAY_SAFE_TOOLS, GITHUB_TOOL_NAMES } from "./github/tools";
 import { markShuttingDown, recordRunningSessions, resumeOnHostLink, takeInterruptedSessions, type InterruptibleSession } from "./session-resume";
 import { RESUME_PROMPT } from "./hosts/host-resume";
 import { samePath } from "./paths";
 import { isRecord } from "./type-guards";
+import type { MessageOrigin } from "./message-origin";
+import { branchUpdateNote } from "./git-branches";
+import type { BranchUpdate } from "./git-types";
 import { isClientMessageId, readQueueSnapshot } from "./client-message-ids";
-import { createNotificationDetector } from "./notification-events";
-import { publishNotification } from "./notification-hub";
+import { createNotificationDetector, DIALOG_UI_METHODS, isNotificationAnswerable } from "./notification-events";
+import { publishNotification, publishNotificationDismiss, publishNotificationForgotten } from "./notification-hub";
 import { eventWithToolResultImageUrls } from "./media-cache";
 import type {
   BashResultInfo,
+  ExtensionUiResponse,
   OmpModel,
+  RpcAskDialogQuestion,
   RpcAvailableSlashCommand,
   RpcSessionState,
   SessionStatsInfo,
   WebSessionState,
 } from "./pi-types";
-import type { AgentMessage, CrossSessionHostToolCall, CrossSessionHostToolEvent, ExitedRpcSession, ExtensionWidgetItem } from "./types";
+import type { AgentConfirmPayload, AgentMessage, CrossSessionHostToolCall, CrossSessionHostToolEvent, ExitedRpcSession, ExtensionWidgetItem } from "./types";
 import { isLinkUp, type Host, type HostStatus, type SpawnRequest, type SpawnResult } from "./hosts/host";
 import { freezeHostLinks, getHost, hostOwnsLifecycle, isNotifier, lastUplinkAt, listHosts, orphanExit } from "./hosts/hub";
 import { CREATION_ID_RE, HISTORY_MUTATING_COMMANDS, HostOpError, PEER_MESSAGE_FRAME, PEER_PROMPT_OUTCOME_FRAME } from "./hosts/link-protocol";
@@ -98,6 +105,15 @@ const DISCONNECT_DESTROY_MS = process.env.OMP_WEB_DISCONNECT_DESTROY_MS !== unde
 const READY_TIMEOUT_MS = 120_000;
 const MCP_LIST_TIMEOUT_MS = 15_000;
 const GET_STATE_TIMEOUT_MS = 5_000;
+/** A status read that times out while the child has answered *no* frame since the streak
+ * began is not a busy event loop: a live child answers `get_state` in milliseconds (a
+ * 25 MB session measured 15–56 ms) and every frame proves the loop still runs. Total
+ * silence for this long means the child is wedged, so it is recycled instead of leaving
+ * the outbox's held messages and every poll waiting on a process that never answers again.
+ * A turn the wrapper still believes is running gets the longer budget, because a model
+ * call can legitimately emit nothing for a while. */
+const STATUS_WEDGE_IDLE_MS = 120_000;
+const STATUS_WEDGE_BUSY_MS = 600_000;
 /** The handshake of a just-started or rejoined child: omp's post-`ready` startup work (model refresh, plugin and
  * marketplace updates, hooks) can hold its first answers well past GET_STATE_TIMEOUT_MS. */
 const STARTUP_COMMAND_TIMEOUT_MS = 30_000;
@@ -124,6 +140,9 @@ const AWAITING_AGENT_START_TIMEOUT_MS = 10_000;
 const RESTARTING_MESSAGE = "This session is restarting — retry in a moment.";
 /** Answer to a replayed server agent tool call that changes things: it may have run before the restart. */
 const AGENT_TOOL_UNKNOWN_OUTCOME = "omp-web restarted while this ran; the outcome is unknown, check with list_sessions before retrying";
+const GITHUB_UNKNOWN_OUTCOME = "omp-web restarted while this ran; the outcome is unknown. Inspect workflow runs with github_run_list or github_read; inspect comments or threads with github_read for other writes. Do not automatically repeat a dispatch or rerun.";
+/** A GitHub write is checked on GitHub, not in the session list. */
+const unknownOutcome = (toolName: unknown) => (typeof toolName === "string" && GITHUB_TOOL_NAMES.has(toolName) ? GITHUB_UNKNOWN_OUTCOME : AGENT_TOOL_UNKNOWN_OUTCOME);
 
 /**
  * Failure raised by omp-web itself (not by omp) carrying a stable snake_case
@@ -144,12 +163,117 @@ export class WebRpcError extends Error {
   }
 }
 
+/** Shape check for an ask-dialog `answers` payload. */
+export function isAskAnswers(value: unknown): boolean {
+  return Array.isArray(value) && value.every((answer: unknown) =>
+    isRecord(answer)
+    && typeof answer.id === "string"
+    && Array.isArray(answer.selectedOptions)
+    && answer.selectedOptions.every((option: unknown) => typeof option === "string")
+    && (answer.customInput === undefined || typeof answer.customInput === "string"));
+}
+
+/**
+ * Convert a notification answer to the `ui_response` command the desktop
+ * dialog sends, checking it against the pending dialog's own arguments. A
+ * cancel carries no `value` (omp reads a missing value as cancelled).
+ */
+function uiResponseCommand(
+  pending: { type: string; [key: string]: unknown },
+  response: ExtensionUiResponse,
+): { type: "ui_response"; id: number | string; value?: unknown } {
+  const id = pending.id as number | string;
+  const method = typeof pending.method === "string" ? pending.method : "";
+  const args = Array.isArray(pending.args) ? pending.args : [];
+  if ("cancelled" in response) return { type: "ui_response", id };
+  if (method === "askDialog") {
+    if (!("answers" in response) || !isAskAnswers(response.answers)) {
+      throw new WebRpcError("Invalid ask dialog answers", "invalid_ask_answers");
+    }
+    const questions = Array.isArray(args[0]) ? args[0] as RpcAskDialogQuestion[] : [];
+    const problem = askAnswersProblem(response.answers, questions);
+    if (problem) throw new WebRpcError(`Invalid ask dialog answers: ${problem}`, "invalid_ask_answers");
+    return {
+      type: "ui_response",
+      id,
+      value: {
+        kind: "submit",
+        results: response.answers.map((answer, index) => {
+          const question = questions[index];
+          return {
+            id: answer.id,
+            question: question.question,
+            options: Array.isArray(question.options) ? question.options.map((option) => option.label) : [],
+            multi: question.multi === true,
+            selectedOptions: answer.selectedOptions,
+            ...(answer.customInput !== undefined ? { customInput: answer.customInput } : {}),
+          };
+        }),
+      },
+    };
+  }
+  if ("answers" in response) throw new WebRpcError("This dialog does not take answers", "invalid_ask_answers");
+  if (method === "confirm") {
+    if (!("confirmed" in response)) throw new WebRpcError("This dialog takes a confirmation", "invalid_dialog_answer");
+    return { type: "ui_response", id, value: response.confirmed };
+  }
+  if (method === "select") {
+    const items = Array.isArray(args[1]) ? args[1] : [];
+    const labels = items
+      .map((item) => (typeof item === "string" ? item : isRecord(item) && typeof item.label === "string" ? item.label : undefined))
+      .filter((label): label is string => label !== undefined);
+    if (!("value" in response) || !labels.includes(response.value)) {
+      throw new WebRpcError("The selected option is not offered by this dialog", "invalid_dialog_answer");
+    }
+    return { type: "ui_response", id, value: response.value };
+  }
+  if (!("value" in response)) throw new WebRpcError("This dialog takes a text answer", "invalid_dialog_answer");
+  return { type: "ui_response", id, value: response.value };
+}
+
+/**
+ * Why `answers` cannot answer `questions`, or null when they can. Mirrors omp's
+ * `parseAskDialogResponse` (rpc-mode.ts), which throws on any mismatch: one
+ * answer per question in request order, each naming its own question, only
+ * labels that question offers, no label twice, and a single-select question
+ * takes either one option or free text, never both. omp trims `customInput`, so
+ * blank free text counts as absent. Checking here keeps a rejected payload from
+ * consuming the pending dialog, which would leave the ask tool failed.
+ */
+export function askAnswersProblem(answers: unknown, questions: unknown): string | null {
+  if (!Array.isArray(questions)) return "the pending ask carries no questions";
+  if (!Array.isArray(answers)) return "answers must be an array";
+  if (answers.length !== questions.length) return `answers must carry ${questions.length} entries in question order`;
+  for (const [index, raw] of questions.entries()) {
+    const question = isRecord(raw) ? raw : {};
+    const id = typeof question.id === "string" ? question.id : "";
+    const answer = answers[index];
+    if (!isRecord(answer)) return `answer ${index} must be an object`;
+    if (answer.id !== id) return `answer ${index} must have id ${JSON.stringify(id)}`;
+    const options = Array.isArray(question.options) ? question.options : [];
+    const labels = options.flatMap((option) => (isRecord(option) && typeof option.label === "string" ? [option.label] : []));
+    const selected = answer.selectedOptions;
+    if (!Array.isArray(selected)) return `answer ${JSON.stringify(id)} must carry a selectedOptions array`;
+    const chosen: string[] = [];
+    for (const label of selected) {
+      if (typeof label !== "string" || !labels.includes(label)) return `answer ${JSON.stringify(id)} selected unknown option ${JSON.stringify(label)}`;
+      if (chosen.includes(label)) return `answer ${JSON.stringify(id)} selected ${JSON.stringify(label)} twice`;
+      chosen.push(label);
+    }
+    const custom = answer.customInput;
+    if (custom !== undefined && typeof custom !== "string") return `answer ${JSON.stringify(id)} customInput must be a string`;
+    const text = typeof custom === "string" ? custom.trim() : "";
+    if (question.multi !== true && (chosen.length > 1 || (chosen.length > 0 && text !== ""))) {
+      return `answer ${JSON.stringify(id)} is single-select but carries more than one answer`;
+    }
+  }
+  return null;
+}
+
 // Commands forwarded to omp verbatim (request shape already matches rpc-types).
 const PASSTHROUGH_COMMANDS = new Set([
   "abort",
   "abort_and_prompt",
-  "set_thinking_level",
-  "cycle_thinking_level",
   "cycle_model",
   "get_available_models",
   "set_auto_compaction",
@@ -176,6 +300,8 @@ const PASSTHROUGH_COMMANDS = new Set([
   "btw_cancel",
   "get_btw_history",
   "get_client_message_status",
+  "cancel_scheduled_prompt",
+  "send_scheduled_prompt_now",
 ]);
 
 // Outlasts omp's cold prediction-daemon start (up to 3 × 30s start rounds plus a
@@ -220,7 +346,7 @@ function patchEstimatedTokensAfter(result: unknown): void {
 
 // ============================================================================
 // AgentSessionWrapper
-// Wraps one session's ompweb-omp runner (its channel, runner/src/channel.ts) with the interface the rest of
+// Wraps one session's ompweb-omp runner (its channel, packages/ompweb-runner/src/channel.ts of the oh-my-pi fork) with the interface the rest of
 // the app expects (same command surface pi-web's in-process wrapper offered).
 // ============================================================================
 
@@ -418,6 +544,8 @@ export class AgentSessionWrapper {
   private listeners: EventListener[] = [];
   private pendingUiRequests = new Map<string, UnsequencedAgentEvent>();
   private uiExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Session id each `input` notification was published under, keyed by request id: omp can move the conversation to a new file before the dialog settles, and the retraction tag must still match. */
+  private inputNotificationSessions = new Map<string, string>();
   /** Dialogs omp-web itself raised (confirmFromServer): answered here, never forwarded to omp. */
   private serverUiRequests = new Map<string, (confirmed: boolean) => void>();
   private extensionStatuses = new Map<string, string>();
@@ -428,6 +556,10 @@ export class AgentSessionWrapper {
   private messageCommandGeneration = 0;
   /** Times this child's frames may have been lost (`reconcileAfterGap`). */
   private frameGaps = 0;
+  /** Start of the current run of timed-out status reads with no child frame since (see
+   * `statusQueryWedged`); null when the last status read answered. */
+  private statusTimeoutSince: number | null = null;
+  private framesSinceStatusTimeout = 0;
   private confirmedMessageCommandGeneration = 0;
   private pendingMessageCommands = 0;
   /** The settle read in flight (clearMessageProofTaintIfSettled): a send during it joins it instead of seeing it as busy. */
@@ -476,6 +608,10 @@ export class AgentSessionWrapper {
    * the same conversation moving to a sibling file, not a session switch. */
   private sessionMovePending = false;
   private unsubscribeFrames: (() => void) | null = null;
+  /** Slims and rate-limits subagent frames before they reach any tab (lib/subagent-stream.ts). */
+  private readonly subagentStream = new SubagentStreamLimiter((frame) => {
+    if (this._alive) this.emit(frame);
+  });
   private readonly detectNotification = createNotificationDetector();
   /** Agent activity since the last `session_settled`: background work may still run after the turn ended. */
   private unsettled = false;
@@ -485,11 +621,21 @@ export class AgentSessionWrapper {
   /** Retained until native adoption has replayed pending requests and released live frames. */
   private adoptionReplay?: string[];
   private restarting = false;
+  private restartingProc: RpcProcess | null = null;
   private mcpListWaiter: { resolve: (text: string) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> } | null = null;
   /** Synchronous mutex for getMcpList: checked+set before any await, so two
    *  concurrent callers can never both enter (the waiter/promptRunning
    *  bookkeeping alone is not an atomic gate). */
   private mcpListInFlight = false;
+  /** A /mcp command whose output wait timed out, but whose child may still
+   * deliver that command's output later. While set, command_output frames are
+   * swallowed instead of leaking into the chat stream, and a retry of the MCP
+   * command is refused (see runMcpCommand): the suppression belongs to the
+   * timed-out command, so a retry must not clear it and receive the earlier
+   * command's late output as its own. It clears when the orphaned output
+   * arrives (handleFrame) or at the next prompt boundary (emit), which in
+   * stream order follows any output the child still owes for that command. */
+  private mcpListOutputDiscarded = false;
   private _alive = true;
   /** Host tools the web UI registered via set_host_tools (agent-callable). */
   private hostToolNames: Set<string> = new Set();
@@ -503,6 +649,8 @@ export class AgentSessionWrapper {
   private _adopted = false;
   /** host_tool_call ids awaiting a host_tool_result from the browser. */
   private pendingHostTools = new Map<string, { event: UnsequencedAgentEvent; crossSessionId?: string }>();
+  /** Server-side agent tool calls in flight (answerServerAgentTool); host_tool_cancel aborts them. */
+  private serverToolCalls = new Map<string, AbortController>();
   /** Own host calls no tab has seen yet (see parkHostTool), with their deadlines. */
   private parkedHostTools = new Map<string, ReturnType<typeof setTimeout>>();
   /** Listeners omp-web attaches itself (waitForTurnEnd), not tabs: a parked host call waits for a tab. */
@@ -599,6 +747,10 @@ export class AgentSessionWrapper {
       || this.pendingUiRequests.size > 0 || this.pendingHostTools.size > 0 || this.pendingHostUris.size > 0);
   }
 
+  isRunningShellOnly(): boolean {
+    return this.bashRunning && !this.streaming;
+  }
+
   isAwaitingInput(): boolean {
     return this.pendingUiRequests.size > 0;
   }
@@ -627,6 +779,7 @@ export class AgentSessionWrapper {
     if (!this.hostOwnedLifecycle || !this.canReplaceAdvisor()) return null;
     const old = this.proc;
     this.restarting = true;
+    this.restartingProc = old;
     this.expectedExitProc = old;
     try {
       const spawned = await this.host.spawnRpc(launch, this._sessionId, { replaceAdvisor: true, preparing });
@@ -639,6 +792,7 @@ export class AgentSessionWrapper {
       throw error;
     } finally {
       if (this.expectedExitProc === old) this.expectedExitProc = null;
+      if (this.restartingProc === old) this.restartingProc = null;
       this.restarting = false;
     }
   }
@@ -751,8 +905,9 @@ export class AgentSessionWrapper {
   }
 
   start(): void {
-    this.unsubscribeFrames = this.proc.onFrame((frame) => this.handleFrame(frame));
-    this.watchResync(this.proc);
+    const proc = this.proc;
+    this.unsubscribeFrames = proc.onFrame((frame) => this.handleFrame(frame, proc));
+    this.watchResync(proc);
     this.unsubscribeHostStatus = this.host.onStatus((status) => this.handleHostStatus(status));
     this.reportInterest();
     this.resetIdleTimer();
@@ -778,6 +933,30 @@ export class AgentSessionWrapper {
     return lastUplink !== null && (this.hostDown() || lastUplink <= timeout.dispatchedAt);
   }
 
+  /** True when this timed-out status read proves the child is wedged rather than busy: no
+   * frame has arrived since the streak began, and the silence outlasted any event loop a
+   * live child could hold. The caller recycles the child; a frame in between restarts the
+   * clock, so a streaming turn (which emits constantly) never escalates. */
+  private statusQueryWedged(): boolean {
+    const now = Date.now();
+    if (this.framesSinceStatusTimeout > 0) {
+      this.statusTimeoutSince = null;
+      this.framesSinceStatusTimeout = 0;
+    }
+    if (this.statusTimeoutSince === null) {
+      this.statusTimeoutSince = now;
+      return false;
+    }
+    const budget = this.isRunning() ? STATUS_WEDGE_BUSY_MS : STATUS_WEDGE_IDLE_MS;
+    return now - this.statusTimeoutSince >= budget;
+  }
+
+  /** The child answered again, or its link is gone: the next timeout starts a new streak. */
+  private resetStatusStreak(): void {
+    this.statusTimeoutSince = null;
+    this.framesSinceStatusTimeout = 0;
+  }
+
   /** A remote link that dropped this child's buffered output asks for a reconcile.
    * Duck-typed: a `bun --hot` re-evaluation can leave live transports on an older class. */
   private watchResync(proc: RpcProcess): void {
@@ -788,7 +967,11 @@ export class AgentSessionWrapper {
         this.recoveringUpdates = false;
         for (const [id, event] of [...this.pendingUiRequests]) {
           if (this.serverUiRequests.has(id)) continue;
-          this.forgetPendingUiRequest(id);
+          // The frames that were lost may have answered a dialog, and the replay
+          // that follows may restore it: forget it now (its notification must not
+          // keep offering an answer this server no longer holds), but as a
+          // *forgotten* settlement, so the replayed request is published again.
+          this.settlePendingUiRequest(id, "forgotten");
           this.emit({ type: "ui_end", id: event.id });
         }
       }
@@ -990,6 +1173,7 @@ export class AgentSessionWrapper {
     // live stream and run state must survive; only the id changes.
     const moved = identityChanged && this.sessionMovePending;
     if (identityChanged && !moved) {
+      this.abortServerToolCalls();
       this.resetStream();
       this.promptRunning = false;
       this.awaitingAgentStart = false;
@@ -1187,12 +1371,21 @@ export class AgentSessionWrapper {
     const notifications = this.detectNotification(frame, session);
     if (this.hostOwnedLifecycle && !isNotifier(this.host.id)) return;
     for (const notification of notifications) {
+      // Remember the id it is published under: a later move changes
+      // `_sessionId`, and the retraction must still name the same tag.
+      if (notification.type === "input" && notification.requestId) {
+        this.inputNotificationSessions.set(notification.requestId, notification.sessionId);
+      }
       publishNotification(this.movedFromIds.length ? { ...notification, aliases: this.movedFromIds } : notification);
     }
   }
 
-  private handleFrame(frame: RpcFrame): void {
+  private handleFrame(frame: RpcFrame, sourceProc: RpcProcess = this.proc): void {
     this.resetIdleTimer();
+    // Any frame from the *current* child proves its event loop still runs: a timed-out
+    // status read after this one starts a new wedge streak instead of extending the old
+    // one. A restarting child's buffered frames say nothing about its replacement.
+    if (sourceProc === this.proc) this.framesSinceStatusTimeout += 1;
     const event = frame;
     if (event.type === PEER_MESSAGE_FRAME) {
       this.peerMessageCommands += 1;
@@ -1209,10 +1402,10 @@ export class AgentSessionWrapper {
       const key = `${event.type}:${event.id}`;
       if (this.deliveredCallbacks.has(key)) return;
       this.deliveredCallbacks.add(key);
-      // Only the read-only listing runs again (handled below); anything else may already have run.
-      if (this.replaying && !(event.type === "host_tool_call" && event.toolName === "list_sessions")) {
+      // Only the read-only listing and the idempotent GitHub tools run again (handled below); anything else may already have run.
+      if (this.replaying && !(event.type === "host_tool_call" && typeof event.toolName === "string" && (event.toolName === "list_sessions" || GITHUB_REPLAY_SAFE_TOOLS.has(event.toolName)))) {
         this.proc.sendFrame(event.type === "host_tool_call"
-          ? { type: "host_tool_result", id: event.id, isError: true, result: { content: [{ type: "text", text: AGENT_TOOL_UNKNOWN_OUTCOME }] } }
+          ? { type: "host_tool_result", id: event.id, isError: true, result: { content: [{ type: "text", text: unknownOutcome(event.toolName) }] } }
           : { type: "host_uri_result", id: event.id, isError: true, error: AGENT_TOOL_UNKNOWN_OUTCOME });
         return;
       }
@@ -1229,6 +1422,16 @@ export class AgentSessionWrapper {
           this.mcpListWaiter = null;
           waiter.resolve(event.text);
           notifyRunningChange();
+          return;
+        }
+        // The output of a timed-out /mcp command, arriving late. Swallow it
+        // (and consume the suppression: one command_output frame is the whole
+        // output, matching the waiter contract) instead of leaking a Settings
+        // command's output into the chat stream. A retry cannot be running
+        // while this flag is set, so this frame is the orphan's, not the
+        // retry's — a fresh runMcpCommand never clears the flag.
+        if (this.mcpListOutputDiscarded) {
+          this.mcpListOutputDiscarded = false;
           return;
         }
         // The output of a background `/rename` (see autoTitle) is not chat content.
@@ -1266,6 +1469,8 @@ export class AgentSessionWrapper {
         if (event.isTerminal !== false) {
           // A server dialog belongs to a tool call of this run; nobody can answer it after the run.
           this.dropServerUiRequests();
+          // Held-back progress must land before the run's end, never after it.
+          this.subagentStream.flushAll();
           this.streaming = false;
           this.promptRunning = false;
           this.awaitingAgentStart = false;
@@ -1332,7 +1537,7 @@ export class AgentSessionWrapper {
         }
         break;
       case "ui_end":
-        this.forgetPendingUiRequest(String(event.id));
+        this.settlePendingUiRequest(String(event.id));
         break;
       case "ui":
         this.trackPresentation(event);
@@ -1345,15 +1550,15 @@ export class AgentSessionWrapper {
         // is an explicit error, not a silent hang and not a browser call.
         if (id && toolName && AGENT_TOOL_NAMES.has(toolName)) {
           // Independent pooled creations have durable native-request identity; other mutations stay unknown.
-          if (this.replaying && toolName !== "list_sessions" && (toolName !== "new_session" || !loadWebServerSettings().agentToolsEnabled)) {
+          if (this.replaying && toolName !== "list_sessions" && !GITHUB_REPLAY_SAFE_TOOLS.has(toolName) && (toolName !== "new_session" || !loadWebServerSettings().agentToolsEnabled)) {
             this.proc.sendFrame({
               type: "host_tool_result",
               id,
               isError: true,
-              result: { content: [{ type: "text", text: AGENT_TOOL_UNKNOWN_OUTCOME }] },
+              result: { content: [{ type: "text", text: unknownOutcome(toolName) }] },
             });
           } else if (loadWebServerSettings().agentToolsEnabled) {
-            void this.answerServerAgentTool(event);
+            void this.answerServerAgentTool(event, sourceProc);
           } else {
             this.proc.sendFrame({
               type: "host_tool_result",
@@ -1408,6 +1613,7 @@ export class AgentSessionWrapper {
       }
       case "host_tool_cancel": {
         const targetId = typeof event.targetId === "string" ? event.targetId : "";
+        this.serverToolCalls.get(targetId)?.abort();
         if (targetId && this.cancelPendingHostTool(targetId)) {
           notifyRunningChange();
           return;
@@ -1449,13 +1655,15 @@ export class AgentSessionWrapper {
     }
 
     this.publishNotifications(event);
-    this.emit(event);
+    // Subagent frames are slimmed or held back (newest progress per child per second) before any tab sees them.
+    if (!this.subagentStream.push(event)) this.emit(event);
     notifyRunningChange({ refreshSessionList });
   }
 
-  /** Forget a pending dialog and its expiry timer. */
+  /** Forget a pending dialog, its expiry timer and the id its notification was published under. */
   private forgetPendingUiRequest(id: string): void {
     const wasAsk = isAskRequest(this.pendingUiRequests.get(id));
+    this.inputNotificationSessions.delete(id);
     // An answered or expired dialog no longer waits on the user: the sidebar follows.
     if (this.pendingUiRequests.delete(id)) notifyRunningChange();
     if (wasAsk && !this.isAwaitingAsk()) this.notifyAskClosed();
@@ -1466,20 +1674,74 @@ export class AgentSessionWrapper {
     }
   }
 
+  /**
+   * A pending dialog is settled (answered, cancelled, expired or its child is
+   * gone): forget it and retract the `input` notification it produced, so no
+   * other tab or device keeps offering an answer to a question that is gone.
+   *
+   * `forgotten` is the same for a dialog this server only *dropped*: a resync
+   * lost it, and the frames the host replays can restore the very same request
+   * id. The notification is retracted now (nothing on screen may keep offering
+   * an answer to a question this server no longer holds), but the retraction is
+   * temporary, so a replay of that request announces and pushes it again
+   * instead of being suppressed for the retraction TTL.
+   */
+  private settlePendingUiRequest(id: string, reason: "settled" | "forgotten" = "settled"): boolean {
+    if (!this.pendingUiRequests.has(id)) return false;
+    // Read before forgetting: the tag is the one the notification went out with.
+    const publishedSession = this.inputNotificationSessions.get(id);
+    this.forgetPendingUiRequest(id);
+    // One server publishes a notification and its retraction: a former
+    // notifier must not close what the elected one still owns.
+    if (publishedSession && (!this.hostOwnedLifecycle || isNotifier(this.host.id))) {
+      if (reason === "forgotten") publishNotificationForgotten(publishedSession, id);
+      else publishNotificationDismiss(publishedSession, id);
+    }
+    return true;
+  }
+
+  /**
+   * Answer a blocking dialog from a notification action. The answer is checked
+   * against the pending dialog first (a select takes one of its own options, a
+   * confirm takes a confirmation, an ask takes answers), then it goes through
+   * the same `ui_response` command the desktop dialog sends: that path resolves
+   * a server-owned confirm and applies the offline/restarting gate, so an
+   * answer is never reported when it could not be delivered.
+   */
+  async answerExtensionUiRequest(id: string, response: ExtensionUiResponse): Promise<"answered" | "alreadySettled"> {
+    const pending = this.pendingUiRequests.get(id);
+    if (!pending) return "alreadySettled";
+    const method = typeof pending.method === "string" ? pending.method : "";
+    // Some requests are stored as pending only so they are replayed; omp
+    // registers no resolver for them, so an "answer" would be dropped there
+    // while this server reported success and retracted the notification.
+    if (!DIALOG_UI_METHODS.has(method)) {
+      throw new WebRpcError("This request does not take an answer", "invalid_dialog_answer");
+    }
+    // Keep the route in step with what the notification promised: a dialog the
+    // push had to omit (over-long confirm message, ask question or title, an
+    // oversized payload) is not answerable through the notification route.
+    if (!isNotificationAnswerable(pending)) {
+      throw new WebRpcError("This dialog cannot be answered from a notification", "invalid_dialog_answer");
+    }
+    await this.send(uiResponseCommand(pending, response));
+    return "answered";
+  }
+
   private clearPendingUiRequests(): void {
-    const hadAsk = this.isAwaitingAsk();
     this.dropServerUiRequests();
     for (const timer of this.uiExpiryTimers.values()) clearTimeout(timer);
     this.uiExpiryTimers.clear();
-    this.pendingUiRequests.clear();
-    if (hadAsk) this.notifyAskClosed();
+    // The child is going away (restart, destroy, process exit): every dialog it
+    // waited on is settled, and its notification must not outlive it.
+    for (const id of [...this.pendingUiRequests.keys()]) this.settlePendingUiRequest(id);
   }
 
   /** Settle every server dialog as declined and close it in attached tabs. */
   private dropServerUiRequests(): void {
     for (const [id, resolve] of this.serverUiRequests) {
       this.serverUiRequests.delete(id);
-      this.forgetPendingUiRequest(id);
+      this.settlePendingUiRequest(id);
       this.emit({ type: "ui_end", id });
       resolve(false);
     }
@@ -1490,18 +1752,31 @@ export class AgentSessionWrapper {
    * replay and input-needed notification. Resolves false when declined, when
    * the run ends, or when the session stops.
    */
-  confirmFromServer(title: string): Promise<boolean> {
-    if (!this._alive) return Promise.resolve(false);
+  confirmFromServer(title: string, payload?: AgentConfirmPayload, signal?: AbortSignal): Promise<boolean> {
+    if (!this._alive || signal?.aborted) return Promise.resolve(false);
     const id = `omp-web:${randomUUID()}`;
     const { promise, resolve } = Promise.withResolvers<boolean>();
-    this.serverUiRequests.set(id, resolve);
-    this.handleFrame({ type: "ui_request", id, method: "confirm", args: [title, ""] });
+    const finish = (confirmed: boolean) => {
+      signal?.removeEventListener("abort", abort);
+      resolve(confirmed);
+    };
+    const abort = () => {
+      if (!this.serverUiRequests.delete(id)) return;
+      this.settlePendingUiRequest(id);
+      this.emit({ type: "ui_end", id });
+      finish(false);
+    };
+    this.serverUiRequests.set(id, finish);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    else this.handleFrame({ type: "ui_request", id, method: "confirm", args: [title, ""], ...(payload ? { serverPayload: payload } : {}) });
     return promise;
   }
 
   /** Records a runner dialog as pending; true when it was answered here (auto-approve) and must not reach the browser. */
   private trackUiRequest(event: UnsequencedAgentEvent): boolean {
     const id = String(event.id);
+    if (!this.serverUiRequests.has(id) && "serverPayload" in event) delete event.serverPayload;
     const args = Array.isArray(event.args) ? event.args : [];
     if (this.host.autoApproveExtension()) {
       // Only tool approvals and the “Allow tool: <name>” confirmation are covered.
@@ -1522,7 +1797,7 @@ export class AgentSessionWrapper {
     const timeout = isRecord(options) && typeof options.timeout === "number" ? options.timeout : undefined;
     if (timeout && timeout > 0) {
       event.expiresAt = Date.now() + timeout;
-      const timer = setTimeout(() => this.forgetPendingUiRequest(id), timeout);
+      const timer = setTimeout(() => this.settlePendingUiRequest(id), timeout);
       timer.unref?.();
       this.uiExpiryTimers.set(id, timer);
     }
@@ -1659,6 +1934,21 @@ export class AgentSessionWrapper {
   }
 
   private emit(nativeEvent: UnsequencedAgentEvent): void {
+    // A discarded /mcp list output is swallowed in handleFrame, but the flag
+    // itself also clears here, at the next prompt boundary: in stream order
+    // the child emits any output it still owes for the timed-out command
+    // before starting another prompt, so past this boundary the flag can only
+    // be stale — and leaving it set would swallow a later genuine
+    // command_output. This is what unblocks a retry when the orphan never
+    // arrives at all.
+    if (
+      nativeEvent.type === "agent_start" ||
+      nativeEvent.type === "agent_end" ||
+      nativeEvent.type === "prompt_result" ||
+      nativeEvent.type === "prompt_error"
+    ) {
+      this.mcpListOutputDiscarded = false;
+    }
     // Tool-result images go out (and into the replay snapshot) as media URLs:
     // big screenshots must never sit in the browser's chat state as base64.
     const event = eventWithToolResultImageUrls(nativeEvent);
@@ -1858,7 +2148,7 @@ export class AgentSessionWrapper {
     for (const [id, event] of this.pendingUiRequests) {
       const expiresAt = event.expiresAt as number | undefined;
       if (expiresAt !== undefined && expiresAt <= now) {
-        this.forgetPendingUiRequest(id);
+        this.settlePendingUiRequest(id);
         continue;
       }
       listener({ ...event, web: { streamId: this.streamId, sequence: ++this.streamSequence } });
@@ -1905,30 +2195,28 @@ export class AgentSessionWrapper {
    * A follow_up sent to a running target needs two ends: the running
    * turn ends first, then the queued message's own turn ends.
    */
-  waitForTurnEnd(timeoutMs: number, terminalEndsNeeded = 1): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      let done = false;
-      let endsSeen = 0;
-      const timer = setTimeout(() => finish(new Error("Timed out waiting for the target session's response.")), timeoutMs);
-      timer.unref?.();
-      const detach = this.onEvent((event) => {
-        if (event.type === "agent_end" && event.isTerminal === false) return;
-        if (event.type === "agent_end" || event.type === "prompt_result") {
-          endsSeen += 1;
-          if (endsSeen >= terminalEndsNeeded) finish(null);
-        } else if (event.type === "prompt_error") {
-          finish(new Error(typeof event.errorMessage === "string" ? event.errorMessage : "Target session turn failed."));
-        }
-      }, { internal: true });
-      const finish = (error: Error | null) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        detach();
-        if (error) reject(error);
-        else resolve();
-      };
-    });
+  waitForTurnEnd(timeoutMs: number, terminalEndsNeeded = 1) {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    let done = false;
+    const finish = (error?: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      detach();
+      if (error) reject(error);
+      else resolve();
+    };
+    const timer = setTimeout(() => finish(new Error("Timed out waiting for the target session's response.")), timeoutMs);
+    timer.unref?.();
+    const detach = this.onEvent((event) => {
+      if (event.type === "agent_end" && event.isTerminal === false) return;
+      if (event.type === "agent_end" || event.type === "prompt_result") {
+        if (--terminalEndsNeeded === 0) finish();
+      } else if (event.type === "prompt_error") {
+        finish(new Error(typeof event.errorMessage === "string" ? event.errorMessage : "Target session turn failed."));
+      }
+    }, { internal: true });
+    return { promise, cancel: () => finish() };
   }
 
   /**
@@ -1937,44 +2225,68 @@ export class AgentSessionWrapper {
    * with host_tool_result — never via pendingHostTools, so a later tab
    * disconnect cannot settle it as a UI call.
    */
-  private async answerServerAgentTool(event: UnsequencedAgentEvent): Promise<void> {
+  private async answerServerAgentTool(event: UnsequencedAgentEvent, sourceProc: RpcProcess): Promise<void> {
     const id = typeof event.id === "string" ? event.id : "";
     const toolName = typeof event.toolName === "string" ? event.toolName : "";
     if (!id) return;
+    const proc = sourceProc;
     const sendResult = (text: string, isError = false) => {
-      this.proc.sendFrame({
+      proc.sendFrame({
         type: "host_tool_result",
         id,
         isError,
         result: { content: [{ type: "text", text }] },
       });
     };
+    if (!this._alive || sourceProc === this.restartingProc) {
+      sendResult(this._alive ? RESTARTING_MESSAGE : "Session is no longer running", true);
+      return;
+    }
+    const sourceSessionId = this.sessionId;
+    const sourceSessionFile = this._sessionFile;
+    const cancel = new AbortController();
+    const sendToolResult = (text: string, isError = false) => {
+      if (cancel.signal.aborted && (this.sessionId !== sourceSessionId || this._sessionFile !== sourceSessionFile)) return;
+      sendResult(text, isError);
+    };
+    this.serverToolCalls.set(id, cancel);
     try {
       const args = event.arguments && typeof event.arguments === "object" ? event.arguments as Record<string, unknown> : {};
+      const getSessionId = () => this.sessionId;
       const context: AgentToolContext = {
-        sourceSessionId: this.sessionId,
+        get sourceSessionId() { return getSessionId(); },
+        sourceSessionName: this._sessionName ?? null,
         sourceRequestId: id,
         sourceCwd: this.cwd,
         sourceHostId: this.host.id,
+        sourceHostLabel: this.host.label,
         enabled: loadWebServerSettings().agentToolsEnabled,
+        maxChainDepth: loadWebServerSettings().agentToolChainDepth,
         guard: getAgentToolGuard(),
-        confirm: (title) => this.confirmFromServer(title),
+        confirm: (title, payload) => this.confirmFromServer(title, payload, cancel.signal),
+        signal: cancel.signal,
       };
       if (this.replaying && toolName === "new_session" && (
         args.shareWorkspace === true || args.host != null || !poolProjectBindings(loadPools()).get(this.host.id)?.size
       )) throw new Error(AGENT_TOOL_UNKNOWN_OUTCOME);
       const result = await executeAgentTool(toolName, args, createAgentToolOps(context, this.replaying), context);
-      sendResult(typeof result === "string" ? result : JSON.stringify(result));
+      sendToolResult(typeof result === "string" ? result : JSON.stringify(result));
     } catch (error) {
       if (error instanceof PoolStartError) {
-        sendResult(JSON.stringify({
+        sendToolResult(JSON.stringify({
           error: error.message.slice(0, 1024), code: error.code.slice(0, 128),
           sessionId: error.sessionId, hostId: error.hostId, cwd: error.cwd, delivery: error.delivery,
         }), true);
       } else {
-        sendResult(error instanceof Error ? error.message : String(error), true);
+        sendToolResult(error instanceof Error ? error.message : String(error), true);
       }
+    } finally {
+      if (this.serverToolCalls.get(id) === cancel) this.serverToolCalls.delete(id);
     }
+  }
+
+  private abortServerToolCalls(): void {
+    for (const controller of this.serverToolCalls.values()) controller.abort();
   }
 
   /** Called when a session-changing command re-keyed this wrapper (branch/new_session/switch_session). */
@@ -2007,7 +2319,7 @@ export class AgentSessionWrapper {
     if (this.restarting) throw new WebRpcError(RESTARTING_MESSAGE, "session_restarting");
     if (!this.isAlive()) throw new Error("Session is no longer running");
     if (this.isRunning() || this.historyEditInFlight || this.pendingUiRequests.size > 0 || this.pendingHostTools.size > 0 || this.pendingHostUris.size > 0) throw new WebRpcError("Wait for the current operation to finish", "session_busy");
-    if (this.mcpListWaiter || this.mcpListInFlight) throw new WebRpcError("MCP list is already loading", "mcp_list_loading");
+    if (this.mcpListWaiter || this.mcpListInFlight || this.mcpListOutputDiscarded) throw new WebRpcError("MCP list is already loading", "mcp_list_loading");
 
     // Dedicated synchronous mutex: promptRunning alone is not atomic — two
     // concurrent callers could both pass the isRunning() check, and the second
@@ -2036,6 +2348,12 @@ export class AgentSessionWrapper {
     waiter.timer = setTimeout(() => {
         if (this.mcpListWaiter !== waiter) return;
         this.mcpListWaiter = null;
+        // The child may still deliver this command's output later; mark it
+        // orphaned so handleFrame swallows it instead of leaking it into the
+        // chat stream (or into a retry's waiter). A fresh runMcpCommand does
+        // NOT clear this flag — the retry stays blocked until the output
+        // drains or the next prompt boundary clears it.
+        this.mcpListOutputDiscarded = true;
         rejectOutput(new WebRpcError("Timed out while loading MCP servers", "mcp_list_timeout"));
       }, MCP_LIST_TIMEOUT_MS);
     // Don't pin the event loop if the caller never awaits (route aborted): the
@@ -2091,7 +2409,7 @@ export class AgentSessionWrapper {
       notifyRunningChange();
     }
   }
-  private buildWebState(state: RpcSessionState): WebSessionState {
+  private buildWebState(state: RpcSessionState, includeSystemPrompt = true): WebSessionState {
     const wasRunning = this.isRunning();
 
     // Reconcile process-side flags with authoritative child state.
@@ -2152,8 +2470,11 @@ export class AgentSessionWrapper {
       ...(state.supportsClientMessageIds === true ? { supportsClientMessageIds: true } : {}),
       tokensPerSecond: state.tokensPerSecond ?? null,
       contextUsage: state.contextUsage ?? null,
-      systemPrompt: state.systemPrompt?.join("\n\n") ?? "",
+      // `?systemPrompt=0` drops the ~13 KB prompt from the 15 s state poll.
+      ...(includeSystemPrompt ? { systemPrompt: state.systemPrompt?.join("\n\n") ?? "" } : {}),
       thinkingLevel: state.thinkingLevel ?? "off",
+      observedThinkingLevel: state.thinkingLevel,
+      configuredThinkingLevel: state.configuredThinkingLevel ?? state.configured,
       // The child's per-family tier map is authoritative: it changes when the
       // model switches families (isFastModeEnabled is family-scoped) or when
       // the runtime auto-disables priority (e.g. after an Anthropic reject).
@@ -2164,6 +2485,7 @@ export class AgentSessionWrapper {
       slowModeEnabled: state.slowModeEnabled ?? false,
       slowModeScope: state.slowModeScope,
       usageLimit: state.usageLimit,
+      scheduledPrompts: state.scheduledPrompts ?? [],
       todoPhases: state.todoPhases ?? [],
       extensionStatuses: Array.from(this.extensionStatuses, ([key, text]) => ({ key, text })),
       extensionWidgets: Array.from(this.extensionWidgets.values()),
@@ -2292,6 +2614,8 @@ export class AgentSessionWrapper {
     // Stays true for the whole restart so send() rejects commands that would
     // otherwise hit the disposed or half-built child.
     this.restarting = true;
+    this.restartingProc = old;
+    this.abortServerToolCalls();
     let resumable: boolean;
     try {
       // Asked before touching the live child: a remote host can be offline,
@@ -2299,6 +2623,7 @@ export class AgentSessionWrapper {
       resumable = !!sessionFile && await this.host.sessionFileExists(sessionFile);
     } catch (error) {
       this.restarting = false;
+      this.restartingProc = null;
       throw error;
     }
     this.resetStream();
@@ -2364,7 +2689,7 @@ export class AgentSessionWrapper {
       this.deliveredCallbacks.clear();
       this.messageCommandGeneration += 1;
       this.confirmedMessageCommandGeneration = this.messageCommandGeneration;
-      this.unsubscribeFrames = proc.onFrame((frame) => this.handleFrame(frame));
+      this.unsubscribeFrames = proc.onFrame((frame) => this.handleFrame(frame, proc));
       this.watchResync(proc);
       this.reportInterest();
       try {
@@ -2407,6 +2732,7 @@ export class AgentSessionWrapper {
         throw error;
       }
     } finally {
+      this.restartingProc = null;
       this.restarting = false;
     }
     notifyRunningChange();
@@ -2427,6 +2753,23 @@ export class AgentSessionWrapper {
       preparing?.setPreparing?.(false);
       this.reportInterest();
     }
+  }
+  async updateBranch(command: Record<string, unknown>): Promise<void> {
+    const message = command.message;
+    if (typeof message !== "string" || message.trimStart().startsWith("/") || this.isRunning()) return;
+    if (!this.host.supportsWorkspaceOp("updateBranch")) return;
+    let update: BranchUpdate | null = null;
+    try {
+      const result = await this.host.workspaceOps.updateBranch(this.cwd, { sessionId: this._sessionId, cwd: this.cwd });
+      if (result.ok) update = result.value.update;
+    } catch (error) {
+      if (error instanceof HostOpError && error.status < 503) return;
+      throw error;
+    }
+    if (!update) return;
+    const note = branchUpdateNote(update);
+    this.emit({ type: "notice", level: update.status === "updated" ? "info" : "warning", message: note, branchUpdate: update });
+    if (update.status !== "updated") command.message = `${message}\n\n${note}`;
   }
   /** Process-local admission only, not a native message id: overlapping writes make echo inference uncertain. */
   getMessageCommandGeneration(): number { return this.messageCommandGeneration; }
@@ -2492,8 +2835,8 @@ export class AgentSessionWrapper {
     };
   }
 
-  /** `origin`: the command a caller submitted through `send`; marked once its native message write begins. */
-  private async sendNativeMessageCommand<T = unknown>(command: { type: string; [key: string]: unknown }, timeoutMs?: number, origin?: object): Promise<T> {
+  /** `correlationKey`: the command a caller submitted through `send`; marked once its native message write begins. */
+  private async sendNativeMessageCommand<T = unknown>(command: { type: string; [key: string]: unknown }, timeoutMs?: number, correlationKey?: object): Promise<T> {
     const message = IMAGE_BEARING_COMMANDS.has(command.type);
     const proof = message && !this.messageReplacement && !this.hasPendingMessageCommands()
       ? watchReplacement(this, command, this.nativeQueuedMessages, this.messageCommandGeneration, false,
@@ -2502,13 +2845,13 @@ export class AgentSessionWrapper {
     if (message) {
       this.messageCommandGeneration += 1;
       this.pendingMessageCommands += 1;
-      if (origin) nativeWrites().add(origin);
+      if (correlationKey) nativeWrites().add(correlationKey);
     }
     const generation = this.messageCommandGeneration;
     try {
       const replacement = proof ?? this.messageReplacement;
       const result = await this.proc.sendCommand<T>(command, timeoutMs, message && replacement
-        ? (_ok, id) => replacement.replied(proof ? command : origin ?? command, id)
+        ? (_ok, id) => replacement.replied(proof ? command : correlationKey ?? command, id)
         : undefined);
       if (message && isRecord(result) && result.agentInvoked === false) {
         this.confirmMessageCommandGeneration(generation);
@@ -2529,11 +2872,13 @@ export class AgentSessionWrapper {
   }
 
 
-  async send(command: Record<string, unknown>, options?: { preserveUnknownDelivery: boolean }): Promise<unknown> {
+  async send(command: Record<string, unknown>, options?: { preserveUnknownDelivery?: boolean; origin?: MessageOrigin }): Promise<unknown> {
     if (this.restarting) throw new WebRpcError(RESTARTING_MESSAGE, "session_restarting");
     if (this.mcpListInFlight) throw new WebRpcError("MCP management is in progress. Try again when it finishes.", "session_busy");
     if (!this.isAlive()) throw new Error("Session is no longer running");
     if (this.hostDown() || this.oldChildExiting) throw this.hostOfflineError("refused");
+    if (command.origin !== undefined) throw new WebRpcError("Message origin is server-owned.", "origin_not_allowed");
+    const trustedCommand = options?.origin ? { ...command, origin: options.origin } : command;
     if (typeof command.type === "string" && command.type.startsWith("abort")) {
       console.info("[omp-web] cancellation-command", JSON.stringify({ sessionId: this._sessionId, type: command.type, at: new Date().toISOString() }));
     }
@@ -2543,13 +2888,13 @@ export class AgentSessionWrapper {
     }
     if (mutatesHistory) this.historyMutationPendingCount += 1;
     try {
-      return await this.withPendingCommand(() => this.dispatchCommand(command, options?.preserveUnknownDelivery === true));
+      return await this.withPendingCommand(() => this.dispatchCommand(trustedCommand, options?.preserveUnknownDelivery === true, command));
     } finally {
       if (mutatesHistory) this.historyMutationPendingCount -= 1;
     }
   }
 
-  private async dispatchCommand(command: Record<string, unknown>, preserveUnknownDelivery = false): Promise<unknown> {
+  private async dispatchCommand(command: Record<string, unknown>, preserveUnknownDelivery = false, correlationKey: object = command): Promise<unknown> {
     const type = command.type as string;
 
     if (IMAGE_BEARING_COMMANDS.has(type)) {
@@ -2570,7 +2915,7 @@ export class AgentSessionWrapper {
         // optimistic turn and lost the message). Degrade into omp's own
         // follow-up queue instead: omp keeps owning the chips and delivers the
         // message once the shell command releases the session.
-        if (this.bashRunning && !this.streaming) return await this.queueWhileShellRunning(command);
+        if (this.isRunningShellOnly()) return await this.queueWhileShellRunning(command, correlationKey);
         const streamingBehavior = command.streamingBehavior as "steer" | "followUp" | undefined;
         if (!streamingBehavior) {
           this.responseObserved = false;
@@ -2593,7 +2938,8 @@ export class AgentSessionWrapper {
             ...(toImageContents(command.images) ? { images: toImageContents(command.images) } : {}),
             ...(streamingBehavior ? { streamingBehavior } : {}),
             ...(isClientMessageId(command.clientMessageId) ? { clientMessageId: command.clientMessageId } : {}),
-          }, PROMPT_ACK_TIMEOUT_MS, command);
+            ...(isRecord(command.origin) ? { origin: command.origin } : {}),
+          }, PROMPT_ACK_TIMEOUT_MS, correlationKey);
           // Slash commands fully consumed by a builtin report agentInvoked:false
           // in the ack itself — no prompt_result frame follows.
           if (ack?.agentInvoked === false && !streamingBehavior) {
@@ -2641,13 +2987,14 @@ export class AgentSessionWrapper {
         // `steer` has the same collision while a `!!` shell command runs — and
         // there is no live turn to steer anyway, so it joins the follow-up
         // queue like a prompt would.
-        if (type === "steer" && this.bashRunning && !this.streaming) return await this.queueWhileShellRunning(command);
+        if (type === "steer" && this.isRunningShellOnly()) return await this.queueWhileShellRunning(command, correlationKey);
         await this.sendNativeMessageCommand({
           type,
           message: command.message as string,
           ...(toImageContents(command.images) ? { images: toImageContents(command.images) } : {}),
           ...(isClientMessageId(command.clientMessageId) ? { clientMessageId: command.clientMessageId } : {}),
-        }, undefined, command);
+          ...(isRecord(command.origin) ? { origin: command.origin } : {}),
+        }, undefined, correlationKey);
         return null;
       }
 
@@ -2687,13 +3034,40 @@ export class AgentSessionWrapper {
       case "get_state": {
         try {
           const state = await this.proc.sendCommand<RpcSessionState>({ type: "get_state" }, GET_STATE_TIMEOUT_MS);
-          return this.buildWebState(state);
+          this.resetStatusStreak();
+          return this.buildWebState(state, command.systemPrompt !== false);
         } catch (error) {
           if (error instanceof RpcCommandTimeoutError) {
             // This is only an observer poll. A busy event loop or delayed RPC
             // response is not authority to stop generation or a pending tool.
             console.warn("[omp-web] status-query-timeout", JSON.stringify({ sessionId: this._sessionId, timeoutMs: GET_STATE_TIMEOUT_MS, running: this.isRunning(), action: "preserved", at: new Date().toISOString() }));
+            // A link that went quiet is not a wedged child: it keeps running on its
+            // host, and the reconcile on reconnect settles the run.
+            if (this.linkLostDuring(error)) {
+              this.resetStatusStreak();
+            } else if (this.statusQueryWedged()) {
+              // Nothing on this child will answer the outbox's start or any later poll:
+              // recycle it like the prompt-ack timeout path, so the next read gets a
+              // fresh child and the messages held behind this one go out.
+              console.warn("[omp-web] status-query-wedged", JSON.stringify({ sessionId: this._sessionId, timeoutMs: GET_STATE_TIMEOUT_MS, running: this.isRunning(), action: "recycled", at: new Date().toISOString() }));
+              await this.destroyAndWait("session-unresponsive", true);
+              throw new WebRpcError("The OMP session stopped responding and was reset.", "session_unresponsive");
+            }
             throw new WebRpcError("The OMP status query timed out. The session was left running; retry shortly.", "session_state_timeout");
+          }
+          throw error;
+        }
+      }
+
+      case "cycle_thinking_level":
+      case "set_thinking_level": {
+        try {
+          const result = await this.proc.sendCommand(command as { type: string }, preserveUnknownDelivery ? PROMPT_ACK_TIMEOUT_MS : undefined);
+          this.invalidateSessionLists();
+          return result ?? null;
+        } catch (error) {
+          if (error instanceof RpcCommandTimeoutError) {
+            throw new WebRpcError("OMP did not acknowledge the thinking level change. Check the session's current setting.", "thinking_level_timeout");
           }
           throw error;
         }
@@ -2724,11 +3098,19 @@ export class AgentSessionWrapper {
         return this.editMessage(command.entryId);
 
       case "fork": {
-        // omp's `branch` is pi-web's fork: it creates a branched session file
-        // and switches this live process onto it (entryId must be a user
-        // message entry, matching the web UI's fork buttons).
+        // Two shapes, resolved by lib/chat-fork.ts: `clone` forks the whole
+        // session (the runner's bare `fork`, like the TUI's `/fork`, for the
+        // newest reply, which has no later prompt to branch at); otherwise
+        // omp's `branch` creates a branched session file at a user entry
+        // and switches this live process onto it.
         if (this.bashRunning) {
           throw new Error("Cannot fork while a shell command is running");
+        }
+        if (command.clone === true) {
+          const result = await this.proc.sendCommand<{ cancelled: boolean }>({ type: "fork" });
+          if (result.cancelled) return { cancelled: true };
+          const newSessionId = await this.refreshIdentityAfterSessionChange();
+          return { cancelled: false, newSessionId };
         }
         const result = await this.proc.sendCommand<{ text: string; cancelled: boolean }>({
           type: "branch",
@@ -2815,16 +3197,24 @@ export class AgentSessionWrapper {
         // The runner numbers its dialogs and ignores any other id; only ompweb's own confirms keep string ids.
         const runnerId = serverRequest ? undefined : /^\d+$/.test(key) ? Number(key) : NaN;
         if (runnerId !== undefined && !Number.isSafeInteger(runnerId)) throw new WebRpcError("Invalid dialog id", "invalid_ui_response");
-        const method = this.pendingUiRequests.get(key)?.method;
+        const pending = this.pendingUiRequests.get(key);
+        const method = pending?.method;
         // A malformed answer would drop the dialog from reconnect replay while omp rejects it.
         if (value !== undefined && (method === "askDialog" || method === "formDialog") && !isRecord(value)) {
           throw new WebRpcError("Invalid dialog answer", "invalid_ui_response");
         }
+        // omp's ask dialog parses the submitted results exactly: one answer per
+        // question, only offered labels, no duplicate on a single-select. Refuse
+        // a payload omp would reject before the dialog is consumed.
+        if (value !== undefined && method === "askDialog" && isRecord(value) && value.kind === "submit") {
+          const questions = pending && Array.isArray(pending.args) ? (pending.args as unknown[])[0] : undefined;
+          const problem = askAnswersProblem(value.results, questions);
+          if (problem) throw new WebRpcError(`Invalid ask dialog answers: ${problem}`, "invalid_ask_answers");
+        }
         if (value !== undefined && method === "formDialog" && isRecord(value) && !isRecord(value.data)) {
           throw new WebRpcError("Invalid form dialog answer", "invalid_ui_response");
         }
-        const wasPending = this.pendingUiRequests.has(key);
-        this.forgetPendingUiRequest(key);
+        const wasPending = this.settlePendingUiRequest(key);
         if (serverRequest) {
           this.serverUiRequests.delete(key);
           serverRequest(value === true);
@@ -2962,10 +3352,9 @@ export class AgentSessionWrapper {
           }
           const result: unknown = await this.sendNativeMessageCommand(
             command as { type: string },
-            type === "predict_word" ? PREDICT_WORD_TIMEOUT_MS : preserveUnknownDelivery && type === "set_thinking_level" ? PROMPT_ACK_TIMEOUT_MS : undefined,
-            command,
+            type === "predict_word" ? PREDICT_WORD_TIMEOUT_MS : undefined,
+            correlationKey,
           );
-          if (type === "set_thinking_level") this.invalidateSessionLists();
           return result ?? null;
         }
         throw new Error(`Unsupported command: ${type}`);
@@ -2984,14 +3373,15 @@ export class AgentSessionWrapper {
    * The reply carries the degradation so the client can tell the user their
    * message was queued, not steered.
    */
-  private async queueWhileShellRunning(command: Record<string, unknown>): Promise<unknown> {
+  private async queueWhileShellRunning(command: Record<string, unknown>, correlationKey: object = command): Promise<unknown> {
     const images = toImageContents(command.images);
     await this.sendNativeMessageCommand({
       type: "follow_up",
       message: command.message as string,
       ...(images ? { images } : {}),
       ...(isClientMessageId(command.clientMessageId) ? { clientMessageId: command.clientMessageId } : {}),
-    }, undefined, command);
+      ...(isRecord(command.origin) ? { origin: command.origin } : {}),
+    }, undefined, correlationKey);
     return { queued: true, queue: "followUp", reason: "shellRunning" };
   }
 
@@ -3008,6 +3398,7 @@ export class AgentSessionWrapper {
     if (this.destroyPromise) return untilHostDown(this.host, this.destroyPromise);
     if (!this._alive) return;
     console.info("[omp-web] session-dispose", JSON.stringify({ sessionId: this._sessionId, reason, running: this.isRunning(), pendingDialogs: this.pendingUiRequests.size, at: new Date().toISOString(), caller: new Error().stack?.split("\n").slice(2, 5).map((line) => line.trim()) }));
+    this.abortServerToolCalls();
     this._alive = false;
     this.reportInterest();
     this.deliveredCallbacks.clear();
@@ -3028,6 +3419,7 @@ export class AgentSessionWrapper {
       this.sessionFileSignalTimer = null;
     }
     this.unsubscribeFrames?.();
+    this.subagentStream.dispose();
     this.unsubscribeHostStatus?.();
     this.unsubscribeHostStatus = null;
     this.clearPendingUiRequests();
@@ -3341,36 +3733,47 @@ function getAgentToolGuard(): AgentToolGuard {
   return globalThis.__ompAgentToolGuard;
 }
 
+/** A person's message reached the session (#591): every id it answers to starts a new agent-tool chain. */
+export function resetAgentToolChainDepth(...sessionIds: string[]): void {
+  const guard = getAgentToolGuard();
+  for (const sessionId of sessionIds) {
+    if (!sessionId) continue;
+    for (const key of getRpcSessionKeys(sessionId)) guard.resetDepth(key);
+  }
+}
+
 /** omp's command for each agent-tool delivery; the `Record` makes a new delivery fail to compile until it is mapped. */
-const DELIVERY_COMMAND: Record<AgentToolDeliverInput["delivery"], string> = { prompt: "prompt", steer: "steer", followUp: "follow_up" };
+const DELIVERY_COMMAND: Record<AgentToolDeliverResult["delivery"], string> = { prompt: "prompt", steer: "steer", followUp: "follow_up" };
 
 /**
  * Real session operations behind lib/agent-tools executeAgentTool.
  * Reuses the existing spawn/resume and message-send paths (startRpcSession,
- * wrapper.send) instead of a second session engine. Delivery rules, kept
- * explicit because omp's commands do not all make sense in every state:
- * - prompt: only when the target is idle (starts a new turn);
- * - steer: only when the target is running (steers that turn);
- * - followUp: any state (queues behind a running turn, or starts one
- *   when idle — omp owns the queue, as with the UI's follow-ups).
+ * wrapper.send) instead of a second session engine. Delivery follows the
+ * target's state: prompt when it is idle (starts a new turn), steer when it
+ * runs (steers that turn), follow-up while it waits on an ask (a steer would
+ * abort the ask).
  * A waited delivery registers its turn-end waiter BEFORE sending, then
  * reads the turn's final text with get_last_assistant_text.
  */
 function createAgentToolOps(source: AgentToolContext, replaying: boolean): AgentToolSessionOps {
+  const hosts = (): AgentToolHost[] => {
+    const local = getHost(LOCAL_HOST_ID);
+    return [
+      { id: local.id, label: local.label, online: isLinkUp(local.status()), allowAgentStart: true },
+      ...listHosts().map((h) => ({ id: h.id, label: h.label, online: isLinkUp(h.status), allowAgentStart: h.allowAgentStart })),
+    ];
+  };
   return {
+    github: createGithubToolOps(hosts),
     async listSessions() {
       const running = new Set(getRunningRpcSessionIds());
       const sessions = await listSessionsAllHosts();
       return sessions.map((s) => ({ id: s.id, name: s.name, cwd: s.cwd, running: running.has(s.id), hostId: s.hostId ?? LOCAL_HOST_ID }));
     },
 
-    listHosts() {
-      const local = getHost(LOCAL_HOST_ID);
-      return [
-        { id: local.id, label: local.label, online: isLinkUp(local.status()), allowAgentStart: true },
-        ...listHosts().map((h) => ({ id: h.id, label: h.label, online: isLinkUp(h.status), allowAgentStart: h.allowAgentStart })),
-      ];
-    },
+    listHosts: hosts,
+
+    messagesUnasked: readAgentMessagesUnaskedFromDisk,
 
     async createSession(input, authorize) {
       const authorizeHost = (host: Host) => {
@@ -3378,12 +3781,16 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
         if (!configured) throw new Error(`Unknown host: ${host.id}`);
         return authorize(configured);
       };
-      const initialize = async (session: AgentSessionWrapper, preserveUnknownDelivery: boolean) => {
+      const initialize = async (session: AgentSessionWrapper, preserveUnknownDelivery: boolean, promptId = input.clientMessageId) => {
         if (input.provider && input.modelId) {
           await session.send({ type: "set_model", provider: input.provider, modelId: input.modelId }, { preserveUnknownDelivery });
         }
         if (input.name) await session.send({ type: "set_session_name", name: input.name }, { preserveUnknownDelivery });
-        if (input.prompt) await session.send({ type: "prompt", message: input.prompt }, { preserveUnknownDelivery });
+        if (input.prompt) await session.send({
+          type: "prompt",
+          message: input.prompt,
+          ...(promptId ? { clientMessageId: promptId } : {}),
+        }, { preserveUnknownDelivery, origin: input.origin });
       };
       if (!input.shareWorkspace && !input.explicitHost && input.hostId === source.sourceHostId) {
         const sessions = await listSessionsAllHosts();
@@ -3394,15 +3801,31 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
         if (binding) {
           const creationId = createHash("sha256").update("ompweb:agent-creation:v1:")
             .update(JSON.stringify([source.sourceSessionId, source.sourceRequestId])).digest("hex");
-          const result = await startPooledSession({ creationId, poolId: binding.pool.id, projectId: binding.project.id, intent: { ...input } }, async (host, prepared, id, onStarted) => {
+          const result = await startPooledSession({
+            creationId,
+            poolId: binding.pool.id,
+            projectId: binding.project.id,
+            intent: { ...input, clientMessageId: undefined, origin: undefined },
+          }, async (host, prepared, id, onStarted) => {
             const started = await startNewRpcSession(host, prepared.cwd, undefined, false, true, id);
             if (!started.ok) throw new HostOpError(started.status, started.code, started.error);
             const { session, realSessionId } = started.value;
             await onStarted(realSessionId);
-            await session.withPendingCommand(() => initialize(session, true), true);
-            return { sessionId: realSessionId };
+            const promptId = input.prompt
+              ? createHash("sha256").update(`ompweb:agent-prompt:v1:${creationId}`).digest("hex")
+              : undefined;
+            await session.withPendingCommand(() => initialize(session, true, promptId), true);
+            return { sessionId: realSessionId, sessionName: input.name ?? null };
           }, authorizeHost);
-          return { sessionId: result.sessionId };
+          const placedHost = getHost(result.hostId);
+          return {
+            sessionId: result.sessionId,
+            sessionName: input.name ?? null,
+            session: {
+              id: result.sessionId, name: input.name ?? null, hostId: result.hostId,
+              hostLabel: placedHost?.label ?? result.hostId, cwd: result.cwd,
+            },
+          };
         }
       }
       // Standalone/shared creations have no durable admission identity and cannot safely be replayed.
@@ -3423,7 +3846,11 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
         if (!(error instanceof WebRpcError && error.code === "host_offline")) await session.destroyAndWait();
         throw error;
       }
-      return { sessionId: realSessionId };
+      return {
+        sessionId: realSessionId,
+        sessionName: input.name ?? null,
+        session: { id: realSessionId, name: input.name ?? null, hostId: host.id, hostLabel: host.label, cwd: input.cwd },
+      };
     },
 
     async deliver(input): Promise<AgentToolDeliverResult> {
@@ -3441,26 +3868,24 @@ function createAgentToolOps(source: AgentToolContext, replaying: boolean): Agent
       }
       const target = wrapper;
       // A steer would interrupt the target's open ask: it goes as a follow-up, which the result reports.
-      let delivery = input.delivery;
+      const awaitingAsk = target.isAwaitingAsk();
+      const delivery = awaitingAsk || target.isRunningShellOnly() ? "followUp" : target.isRunning() ? "steer" : "prompt";
       const send = async () => {
-        const wasRunning = target.isRunning();
-        if (input.delivery === "prompt" && wasRunning) {
-          throw new Error("Target session is running; use delivery \"steer\" or \"followUp\" for a running target.");
-        }
-        if (input.delivery === "steer" && !wasRunning) {
-          throw new Error("Target session is not running; use delivery \"prompt\" to start a turn.");
-        }
-        if (delivery === "steer" && target.isAwaitingAsk()) delivery = "followUp";
-        const terminalEndsNeeded = delivery === "followUp" && wasRunning ? 2 : 1;
-        const waiter = input.wait ? target.waitForTurnEnd(input.waitTimeoutMs, terminalEndsNeeded) : null;
-        await target.send({ type: DELIVERY_COMMAND[delivery], message: input.message });
-        return { waiter }; // Boxed: the lease ends at delivery, not at the turn's end.
+        const { message, origin } = input.attribute(delivery);
+        await target.send({ type: DELIVERY_COMMAND[delivery], message, clientMessageId: input.clientMessageId }, { origin });
+        input.onAccepted?.();
       };
-      const { waiter } = cold ? await wrapper.withPendingCommand(send, true) : await send();
-      if (!input.wait || !waiter) {
+      const dispatch = () => cold ? target.withPendingCommand(send, true) : send();
+      if (!input.wait) {
+        await dispatch();
         return { accepted: true, targetSessionId: input.sessionId, delivery, waited: false, responseText: null };
       }
-      await waiter;
+      const waiter = target.waitForTurnEnd(input.waitTimeoutMs, awaitingAsk ? 2 : 1);
+      try {
+        await Promise.all([dispatch(), waiter.promise]);
+      } finally {
+        waiter.cancel();
+      }
       const last = (await wrapper.send({ type: "get_last_assistant_text" })) as { text?: unknown } | null;
       return {
         accepted: true,
@@ -3611,13 +4036,39 @@ export async function startRpcSession(
   // omp >= 18.5 lets only one process own a session file; a second `--resume`
   // child would fork into a new nested session on its first write. Reuse the
   // live wrapper that already reports this file (e.g. after it moved files).
-  if (sessionFile && !existing) {
+  // A dead keyed wrapper must not skip this scan: it owns nothing anymore,
+  // and a live wrapper under another key may already own this file.
+  if (sessionFile && (!existing || !existing.isAlive())) {
     for (const candidate of new Set(registry.values())) {
-      if (candidate.isAlive() && candidate.sessionFile && samePath(candidate.sessionFile, sessionFile)) {
-        registry.set(sessionId, candidate);
-        notifyRunningChange({ refreshSessionList: true });
-        return { session: candidate, realSessionId: candidate.sessionId };
+      if (!candidate.isAlive() || !candidate.sessionFile || !samePath(candidate.sessionFile, sessionFile)) continue;
+      // The scan must not silently reuse a live owner whose spawn-time
+      // --advisor flag the caller just toggled: apply the same gate as the
+      // keyed path above (unknown legacy flag, no opinion, busy child, or an
+      // unreplaceable host-owned child all reuse; an idle mismatch replaces).
+      const candidateEffectiveAdvisor = advisor === true || candidate.launchAdvisor === true;
+      const reuseCandidate = advisor === undefined
+        || (candidate.adopted && !candidate.hostOwnedLifecycle)
+        || candidate.advisorSpawned === candidateEffectiveAdvisor
+        || candidate.isRunning()
+        || candidate.isEditingHistory()
+        || (candidate.hostOwnedLifecycle && !candidate.canReplaceAdvisor());
+      if (!reuseCandidate) {
+        if (candidate.hostOwnedLifecycle) {
+          replacement = await candidate.replaceAdvisorIfIdle(launch, preparingCommand) ?? undefined;
+          if (replacement) break;
+          // The daemon could not replace it: keep the live owner, as the
+          // keyed path does when its replacement comes back null.
+        } else {
+          // Replace the mismatched owner instead of spawning beside it: a
+          // second --resume child would fork into a nested session.
+          await candidate.destroyAndWait("advisor", true);
+          if (candidate.destroyPromise) await untilHostDown(candidate.host, candidate.destroyPromise);
+          continue;
+        }
       }
+      registry.set(sessionId, candidate);
+      notifyRunningChange({ refreshSessionList: true });
+      return { session: candidate, realSessionId: candidate.sessionId };
     }
   }
 

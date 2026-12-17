@@ -12,11 +12,14 @@ import { useMobileSidebarGestures } from "@/hooks/useMobileSidebarGestures";
 import { SessionSidebar } from "./SessionSidebar";
 import type { SearchMatchTarget } from "./SessionSearchMatches";
 import type { WorktreeContext } from "./SessionSidebar-helpers";
+import { WorktreePicker } from "./WorktreesPanel";
 import { ToastProvider } from "./ui/toast";
 import { toast } from "./ui/toast";
 import { notificationHistory, useUnreadNotificationCount } from "@/lib/notification-history";
 import { ConfirmDialog } from "./ui/field";
+import { ThemedSelect } from "./ui/primitives";
 import { ChatWindow } from "./ChatWindow";
+import { SessionTabs, type SessionTab } from "./SessionTabs";
 import { type Tab } from "./TabBar";
 import { type FileExplorerHandle } from "./FileExplorer";
 import type { RightPanelView } from "./RightPanel";
@@ -37,7 +40,9 @@ import { getFileApiUrl, getFileName, getRelativeFilePath, joinFilePath } from "@
 import { normalizeLocalPath } from "@/lib/file-links";
 import type { WorkspaceFileSource } from "@/lib/workspace-types";
 import { buildAtMentionText, buildFileAtMentionsText, buildFileLineMentionText } from "@/lib/file-fuzzy";
-import { getInitialNavigation } from "@/lib/initial-navigation";
+import { findSessionTarget, getInitialNavigation, initialSessionMatches, sameSessionTarget, sessionNavigationUrl } from "@/lib/initial-navigation";
+import type { SubagentInfo } from "@/lib/subagent-types";
+import { agentLinkTarget } from "@/lib/agent-links";
 import { comparableProjectPath } from "@/lib/comparable-path";
 import { foldedHostProjectKey, hostProjectKey, LOCAL_HOST_ID, remoteHostId, projectIdentity, projectTargetId } from "@/lib/project-ordering";
 import { isClusterTarget } from "@/lib/hosts/cluster";
@@ -56,8 +61,12 @@ import {
   AppUpdateTransportError,
   COMPLETED_APP_UPDATE_KEY,
   DISMISSED_APP_UPDATE_KEY,
+  commitAppUpdate,
   fetchAppUpdateJson,
+  isAwaitingAppUpdateApproval,
   isExactLegacyTargetCompletion,
+  isStaleAppUpdatePlanError,
+  prepareAppUpdate,
   readDismissedVersion,
   rememberDismissedVersion,
   sanitizeAppUpdateError,
@@ -80,6 +89,7 @@ import type { CrossSessionHostToolCall, ManagedProject, SessionInfo, SessionTree
 import { runHostTool } from "@/hooks/useAgentSession-stream";
 import { sendAgentCommand } from "@/lib/agent-client";
 import { openEventStream } from "@/lib/event-stream";
+import { randomUUID } from "@/lib/random-uuid";
 import type { ChatInputHandle } from "./ChatInput";
 import type { SessionStatsInfo, GenerationSpeedInfo } from "@/lib/pi-types";
 import type { SettingsTab } from "./SettingsTabs";
@@ -91,8 +101,10 @@ import {
   getMonotonicAppUpdateStage,
   type AppUpdateInfo,
   type AppUpdatePhase,
+  type AppUpdatePlanStatus,
   type AppUpdateStage,
 } from "./AppUpdateDialog";
+import type { UpgradeApproval, UpgradePlan } from "@/lib/upgrade-types";
 import { UpdateToastBody } from "./UpdateToast";
 import { ArchiveBrowser } from "./ArchiveBrowser";
 import { publishSessionsChanged } from "@/lib/session-change-bus";
@@ -112,6 +124,22 @@ const EXPAND_THINKING_STORAGE_KEY = "omp-web:expand-thinking";
 const PROVIDER_USAGE_VISIBLE_STORAGE_KEY = "omp-web:provider-usage-visible";
 const NATIVE_SELECT_ALL_STORAGE_KEY = "omp-web:scope-native-select-all";
 const OPEN_URL_AUTOMATICALLY_STORAGE_KEY = "omp-web:open-url-automatically";
+const SESSION_TABS_STORAGE_KEY = "omp-web:session-tabs";
+
+/** Tabs the user left open, restored across reloads; validated, never trusted blindly. */
+function loadSessionTabs(): SessionTab[] {
+  try {
+    const raw = window.localStorage.getItem(SESSION_TABS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is SessionTab => typeof entry === "object" && entry !== null
+      && typeof (entry as SessionTab).id === "string" && (entry as SessionTab).id.length > 0
+      && ((entry as SessionTab).hostId === undefined || typeof (entry as SessionTab).hostId === "string"));
+  } catch {
+    return [];
+  }
+}
 
 
 type AutoNameStatus =
@@ -129,6 +157,36 @@ export function AppShell({ appName }: { appName: string }) {
   const isMobile = useIsMobile();
   const isCompactOverlay = useIsCompactOverlay();
   const [selectedSession, setSelectedSession] = useState<SessionInfo | null>(null);
+  const currentNavigation = useMemo(() => getInitialNavigation(searchParams), [searchParams]);
+  const childId = selectedSession && initialSessionMatches(selectedSession, currentNavigation) ? currentNavigation.subagentId : undefined;
+  const [roster, setRoster] = useState<{ parent: SessionInfo; agents: SubagentInfo[]; shape: string } | null>(null);
+  const onSubagentsChange = useCallback((agents: SubagentInfo[]) => {
+    if (!selectedSession) return;
+    const shape = agents.map((agent) => `${agent.id}:${agent.status}:${agent.source}`).join();
+    setRoster((prev) => prev?.parent === selectedSession && prev.shape === shape ? prev : { parent: selectedSession, agents, shape });
+  }, [selectedSession]);
+  const openChild = useMemo(() => childId
+    ? agentLinkTarget([childId], roster && selectedSession && sameSessionTarget(roster.parent, selectedSession) ? roster.agents : [])
+    : undefined, [childId, roster, selectedSession]);
+  // Sessions opened in tabs above the chat: every visited session joins, in
+  // visit order; closing a tab only forgets it here, never deletes it.
+  const [openSessionTabs, setOpenSessionTabs] = useState<SessionTab[]>(() => loadSessionTabs());
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SESSION_TABS_STORAGE_KEY, JSON.stringify(openSessionTabs));
+    } catch {
+      // Tabs still work for this page load without persistence.
+    }
+  }, [openSessionTabs]);
+  useEffect(() => {
+    const id = selectedSession?.id;
+    if (!id) return;
+    const hostId = selectedSession?.hostId;
+    setOpenSessionTabs((prev) => {
+      if (prev.some((tab) => tab.id === id && (tab.hostId ?? "local") === (hostId ?? "local"))) return prev;
+      return [...prev, { id, ...(hostId ? { hostId } : {}) }];
+    });
+  }, [selectedSession?.id, selectedSession?.hostId]);
   // The transient identity belongs to one intentional new chat, not one request attempt.
   const [newSessionCwd, setNewSessionCwd] = useState<string | null>(null);
   // Host of newSessionCwd; undefined is this machine. Every host-aware state
@@ -173,13 +231,15 @@ export function AppShell({ appName }: { appName: string }) {
   // UI-only behavior, so it lives in localStorage rather than omp's config.
   const [expandThinkingByDefault, setExpandThinkingByDefault] = useState(false);
   const [hideThinkingBlock, setHideThinkingBlock] = useState(false);
+  // Global omp `advisor.enabled`: brand-new chats start with Advisor on.
+  const [advisorDefault, setAdvisorDefault] = useState(false);
   useEffect(() => {
     // omp's own setting, so the transcript hides thinking when the TUI does.
     // Re-read on focus: the TUI or another tab may have changed it.
     const load = () => {
       fetch("/api/omp-settings")
         .then((response) => (response.ok ? response.json() : null))
-        .then((data: { settings?: { hideThinkingBlock?: boolean } } | null) => { if (data) setHideThinkingBlock(data.settings?.hideThinkingBlock === true); })
+        .then((data: { settings?: { hideThinkingBlock?: boolean; advisor?: { enabled?: boolean } } } | null) => { if (data) { setHideThinkingBlock(data.settings?.hideThinkingBlock === true); setAdvisorDefault(data.settings?.advisor?.enabled === true); } })
         .catch(() => {});
     };
     load();
@@ -307,6 +367,21 @@ export function AppShell({ appName }: { appName: string }) {
   const appUpdateRecoveryCommitAttemptRef = useRef<string | null>(null);
   const appUpdateStageFlowRef = useRef(0);
   const appUpdateAcknowledgementsRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const appUpdateStalledRef = useRef<{ attemptId: string; targetVersion: string } | null>(null);
+  // A prepared plan is only a proposal; `appUpdateApprovalRef` is set solely by an explicit user approval.
+  const [appUpdatePlan, setAppUpdatePlan] = useState<UpgradePlan | null>(null);
+  const [appUpdatePlanStatus, setAppUpdatePlanStatus] = useState<AppUpdatePlanStatus>("idle");
+  const appUpdatePlanRequestRef = useRef<number | null>(null);
+  const appUpdatePlanSeqRef = useRef(0);
+  const appUpdatePlanAttemptRef = useRef<{ attemptId: string; targetVersion: string } | null>(null);
+  const appUpdateApprovalRef = useRef<{ attemptId: string; approval: UpgradeApproval } | null>(null);
+  const discardAppUpdatePlan = useCallback(() => {
+    appUpdatePlanRequestRef.current = null;
+    appUpdatePlanAttemptRef.current = null;
+    appUpdateApprovalRef.current = null;
+    setAppUpdatePlan(null);
+    setAppUpdatePlanStatus("idle");
+  }, []);
   const advanceAppUpdateVisibleStage = useCallback((next: AppUpdateStage) => {
     const visible = getMonotonicAppUpdateStage(appUpdateVisibleStageRef.current, next);
     if (visible === appUpdateVisibleStageRef.current) return;
@@ -380,7 +455,7 @@ export function AppShell({ appName }: { appName: string }) {
 
     setAppUpdate(data);
 
-    if (autoOpen && !data.selfUpdateStatus && data.updateAvailable && data.availableVersion) {
+    if (autoOpen && (!data.selfUpdateStatus || isAwaitingAppUpdateApproval(data)) && data.updateAvailable && data.availableVersion) {
       if (data.selfUpdateSupported === true) {
         if (readDismissedVersion(DISMISSED_APP_UPDATE_KEY) !== data.availableVersion) {
           setAppUpdatePhase("idle");
@@ -448,13 +523,17 @@ export function AppShell({ appName }: { appName: string }) {
     setAppUpdateDialogOpen(true);
   }, []);
 
-  const submitAppUpdateCommit = useCallback((attemptId: string) => {
-    void fetchAppUpdateJson<{ error?: string }>("/api/app-update", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "commit", attemptId }),
-      keepalive: true,
-    }, 202).then(() => {
+  const reviewChangedAppUpdatePlan = useCallback(() => {
+    appUpdateAttemptRef.current = null;
+    appUpdateStartInFlightRef.current = false;
+    resetAppUpdateVisibleStage();
+    discardAppUpdatePlan();
+    setAppUpdateError(t("appUpdateDialog.planChanged"));
+    setAppUpdatePhase("idle");
+  }, [discardAppUpdatePlan, resetAppUpdateVisibleStage, t]);
+
+  const submitAppUpdateCommit = useCallback((attemptId: string, approval: UpgradeApproval) => {
+    void commitAppUpdate(attemptId, approval).then(() => {
       if (appUpdateAttemptRef.current === attemptId) {
         appUpdateCommittedAttemptRef.current = attemptId;
       }
@@ -466,9 +545,14 @@ export function AppShell({ appName }: { appName: string }) {
         return;
       }
       if (appUpdateAttemptRef.current !== attemptId) return;
+      // The plan or hosts changed after approval: show a fresh plan; the old approval is never reused.
+      if (isStaleAppUpdatePlanError(error)) {
+        reviewChangedAppUpdatePlan();
+        return;
+      }
       showAppUpdateFailure(error);
     });
-  }, [showAppUpdateFailure]);
+  }, [reviewChangedAppUpdatePlan, showAppUpdateFailure]);
 
   const recoverPreparedAppUpdate = useCallback((data: AppUpdateInfo, attemptId: string) => {
     const status = data.selfUpdateStatus;
@@ -477,9 +561,14 @@ export function AppShell({ appName }: { appName: string }) {
       || status.state !== "prepared"
       || (status.stage !== "preparing" && status.stage !== "stopping")
     ) return;
+    // Only a recorded approval may be redelivered; an unapproved prepared attempt stays a proposal.
+    const recorded = appUpdateApprovalRef.current?.attemptId === attemptId ? appUpdateApprovalRef.current.approval : null;
+    const approved = data.upgradePlan?.approved;
+    const approval = recorded ?? (approved && data.upgradePlan ? { planId: data.upgradePlan.id, force: approved.force } : null);
+    if (!approval) return;
     if (appUpdateRecoveryCommitAttemptRef.current === attemptId) return;
     appUpdateRecoveryCommitAttemptRef.current = attemptId;
-    submitAppUpdateCommit(attemptId);
+    submitAppUpdateCommit(attemptId, approval);
   }, [submitAppUpdateCommit]);
 
   const completeAppUpdate = useCallback(async (targetVersion: string) => {
@@ -559,10 +648,23 @@ export function AppShell({ appName }: { appName: string }) {
         return;
       }
     }
+    // The backend keeps the update alive past this deadline: report "still running" and let the user re-read status. Never fail, resubmit or force.
     if (appUpdateAttemptRef.current === attemptId) {
-      showAppUpdateFailure(t("appUpdateDialog.timeout"));
+      appUpdateStalledRef.current = { attemptId, targetVersion };
+      setAppUpdateError(null);
+      setAppUpdatePhase("stalled");
     }
-  }, [advanceAppUpdateVisibleStage, completeAppUpdate, handleTerminalAppUpdate, recoverPreparedAppUpdate, refreshAppUpdate, showAppUpdateFailure, showAppUpdateStagesThrough, t]);
+  }, [advanceAppUpdateVisibleStage, completeAppUpdate, handleTerminalAppUpdate, recoverPreparedAppUpdate, refreshAppUpdate, showAppUpdateFailure, showAppUpdateStagesThrough]);
+
+  // Reads status again for the same attempt; it submits nothing.
+  const checkStalledAppUpdate = useCallback(() => {
+    const stalled = appUpdateStalledRef.current;
+    if (!stalled) return;
+    appUpdateStalledRef.current = null;
+    appUpdateAttemptRef.current = null;
+    setAppUpdatePhase("restarting");
+    void monitorAppUpdate(stalled.attemptId, stalled.targetVersion);
+  }, [monitorAppUpdate]);
 
   useEffect(() => {
     try {
@@ -578,7 +680,7 @@ export function AppShell({ appName }: { appName: string }) {
     void refreshAppUpdate(false, true)
       .then(async (data) => {
         const status = data?.selfUpdateStatus;
-        if (!data || !status) return;
+        if (!data || !status || isAwaitingAppUpdateApproval(data)) return;
         const recoveredStage = status.stage ?? "stopping";
         const initialStage = recoveredStage === "preparing" ? "preparing" : "stopping";
         if (initialStage === "stopping") appUpdateCommittedAttemptRef.current = status.attemptId;
@@ -593,24 +695,25 @@ export function AppShell({ appName }: { appName: string }) {
       .catch(() => {});
   }, [advanceAppUpdateVisibleStage, handleTerminalAppUpdate, monitorAppUpdate, recoverPreparedAppUpdate, refreshAppUpdate, showAppUpdateStagesThrough, t]);
 
-  const proceedWithAppUpdate = useCallback(async () => {
-    if (appUpdateStartInFlightRef.current) return;
+  const proceedWithAppUpdate = useCallback(async (approval: UpgradeApproval) => {
+    const prepared = appUpdatePlanAttemptRef.current;
+    if (
+      appUpdateStartInFlightRef.current
+      || appUpdateAttemptRef.current !== null
+      || !prepared
+      || appUpdatePlan === null
+      || approval.planId !== appUpdatePlan.id
+      || (appUpdatePlan.requiresForce && !approval.force)
+    ) return;
     appUpdateStartInFlightRef.current = true;
     appUpdateCompletingRef.current = false;
     resetAppUpdateVisibleStage();
+    appUpdateApprovalRef.current = { attemptId: prepared.attemptId, approval };
     advanceAppUpdateVisibleStage("preparing");
     setAppUpdatePhase("preparing");
     setAppUpdateError(null);
     try {
-      const prepared = await fetchAppUpdateJson<{ attemptId?: string; targetVersion?: string }>("/api/app-update", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "prepare" }),
-      });
-      if (!prepared.attemptId || !prepared.targetVersion) {
-        throw new Error("Invalid update response");
-      }
-      submitAppUpdateCommit(prepared.attemptId);
+      submitAppUpdateCommit(prepared.attemptId, approval);
       void monitorAppUpdate(prepared.attemptId, prepared.targetVersion);
       await showAppUpdateStagesThrough("stopping");
       if (appUpdateAttemptRef.current !== prepared.attemptId) return;
@@ -618,7 +721,27 @@ export function AppShell({ appName }: { appName: string }) {
     } catch (error) {
       showAppUpdateFailure(error);
     }
-  }, [advanceAppUpdateVisibleStage, monitorAppUpdate, resetAppUpdateVisibleStage, showAppUpdateFailure, showAppUpdateStagesThrough, submitAppUpdateCommit]);
+  }, [advanceAppUpdateVisibleStage, appUpdatePlan, monitorAppUpdate, resetAppUpdateVisibleStage, showAppUpdateFailure, showAppUpdateStagesThrough, submitAppUpdateCommit]);
+
+  // Prepare a plan whenever the dialog is open and idle without one. Preparing never commits.
+  useEffect(() => {
+    if (!appUpdateDialogOpen || appUpdatePhase !== "idle" || appUpdateStartInFlightRef.current || appUpdateAttemptRef.current !== null || appUpdatePlanStatus !== "idle" || appUpdatePlanRequestRef.current !== null) return;
+    const request = ++appUpdatePlanSeqRef.current;
+    appUpdatePlanRequestRef.current = request;
+    setAppUpdatePlanStatus("loading");
+    void prepareAppUpdate().then((prepared) => {
+      if (appUpdatePlanRequestRef.current !== request) return;
+      appUpdatePlanRequestRef.current = null;
+      appUpdatePlanAttemptRef.current = { attemptId: prepared.attemptId, targetVersion: prepared.targetVersion };
+      setAppUpdatePlan(prepared.plan);
+      setAppUpdatePlanStatus("ready");
+    }, (error: unknown) => {
+      if (appUpdatePlanRequestRef.current !== request) return;
+      appUpdatePlanRequestRef.current = null;
+      setAppUpdateError(sanitizeAppUpdateError(error) || null);
+      setAppUpdatePlanStatus("failed");
+    });
+  }, [appUpdateDialogOpen, appUpdatePhase, appUpdatePlanStatus]);
 
   const dismissAppUpdate = useCallback(() => {
     if (appUpdatePhase === "idle" && appUpdate?.availableVersion) {
@@ -626,19 +749,39 @@ export function AppShell({ appName }: { appName: string }) {
       toast.info(t("appUpdateDialog.settingsLater"));
     }
     setAppUpdateDialogOpen(false);
+    if (appUpdateStalledRef.current !== null) return;
     setAppUpdatePhase("idle");
     setAppUpdateError(null);
     appUpdateAttemptRef.current = null;
+    appUpdateStalledRef.current = null;
+    discardAppUpdatePlan();
     resetAppUpdateVisibleStage();
-  }, [appUpdate?.availableVersion, appUpdatePhase, resetAppUpdateVisibleStage, t]);
+  }, [appUpdate?.availableVersion, appUpdatePhase, discardAppUpdatePlan, resetAppUpdateVisibleStage, t]);
+
+  // Retry after a failure, an expired plan or a failed prepare: always a fresh plan, never a resumed approval.
+  const refreshAppUpdatePlan = useCallback(() => {
+    appUpdateAttemptRef.current = null;
+    appUpdateStartInFlightRef.current = false;
+    appUpdateCompletingRef.current = false;
+    discardAppUpdatePlan();
+    resetAppUpdateVisibleStage();
+    setAppUpdateError(null);
+    setAppUpdatePhase("idle");
+  }, [discardAppUpdatePlan, resetAppUpdateVisibleStage]);
 
   const requestAppUpdateFromSettings = useCallback(() => {
     setSettingsTab(null);
+    if (appUpdateStalledRef.current !== null) {
+      checkStalledAppUpdate();
+      window.requestAnimationFrame(() => setAppUpdateDialogOpen(true));
+      return;
+    }
+    discardAppUpdatePlan();
     resetAppUpdateVisibleStage();
     setAppUpdateError(null);
     setAppUpdatePhase("idle");
     window.requestAnimationFrame(() => setAppUpdateDialogOpen(true));
-  }, [resetAppUpdateVisibleStage]);
+  }, [checkStalledAppUpdate, discardAppUpdatePlan, resetAppUpdateVisibleStage]);
   const chatInputRef = useRef<ChatInputHandle | null>(null);
   const topBarRef = useRef<HTMLDivElement>(null);
   const [sessionInfoContainer, setSessionInfoContainer] = useState<HTMLDivElement | null>(null);
@@ -678,14 +821,22 @@ export function AppShell({ appName }: { appName: string }) {
   const [sessionStats, setSessionStats] = useState<SessionStatsInfo | null>(null);
   const [autoNameStatus, setAutoNameStatus] = useState<AutoNameStatus>({ kind: "idle" });
   const autoNameTimerRef = useRef<TimerHandle | undefined>(undefined);
-  const activeSessionIdRef = useRef<string | null>(selectedSession?.id ?? null);
+  const activeSelectedSessionId = selectedSession?.id ?? null;
+  const activeSelectedSessionHostId = selectedSession?.hostId;
+  const activeSessionIdRef = useRef<string | null>(activeSelectedSessionId);
+  const activeSessionTargetRef = useRef<{ id: string; hostId?: string } | null>(
+    activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null,
+  );
   const activeSettingsTabRef = useRef(settingsTab);
+  const childIdRef = useRef(childId);
   const archiveRetryTimerRef = useRef<TimerHandle | undefined>(undefined);
   useEffect(() => () => clearTimeout(archiveRetryTimerRef.current), []);
   useLayoutEffect(() => {
-    activeSessionIdRef.current = selectedSession?.id ?? null;
+    activeSessionIdRef.current = activeSelectedSessionId;
+    activeSessionTargetRef.current = activeSelectedSessionId ? { id: activeSelectedSessionId, hostId: activeSelectedSessionHostId } : null;
     activeSettingsTabRef.current = settingsTab;
-  }, [selectedSession?.id, settingsTab]);
+    childIdRef.current = childId;
+  }, [activeSelectedSessionId, activeSelectedSessionHostId, settingsTab, childId]);
   const handleSessionStatsChange = useCallback((stats: SessionStatsInfo | null) => {
     setSessionStats(stats);
   }, []);
@@ -885,8 +1036,7 @@ export function AppShell({ appName }: { appName: string }) {
     // Live rect, not state: it always reflects the committed width (custom or
     // fluid default), and keeps this callback above the state declarations
     // without a TDZ cycle. The handle only exists while the panel is open.
-    const startWidth = rightPanelRef.current?.getBoundingClientRect().width
-      ?? RIGHT_PANEL_MIN_WIDTH;
+    const measuredWidth = rightPanelRef.current?.getBoundingClientRect().width;
     // Same --ui-scale ground truth as the left sidebar handle: clientX is in
     // viewport pixels while the panel width is zoomed layout pixels.
     let uiScale = 1;
@@ -897,18 +1047,27 @@ export function AppShell({ appName }: { appName: string }) {
     } catch {
       // SSR/unavailable: fall back to unscaled math.
     }
+    const startWidth = measuredWidth === undefined ? RIGHT_PANEL_MIN_WIDTH : measuredWidth / uiScale;
     setRightPanelResizing(true);
+    let frame: number | null = null;
+    const cancelFrame = () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      frame = null;
+    };
+    const applyWidth = () => {
+      frame = null;
+      rightPanelRef.current?.style.setProperty("--right-panel-width", `${pendingRightPanelWidthRef.current}px`);
+    };
     const onMove = (ev: MouseEvent) => {
       // Dragging the left edge left grows the panel: inverse of the sidebar.
-      const next = clampRightPanelWidth(startWidth - (ev.clientX - startX) / uiScale);
-      // Write the CSS variable straight to the DOM: the flex row follows the
-      // pointer without re-rendering the whole AppShell on every mousemove.
-      rightPanelRef.current?.style.setProperty("--right-panel-width", `${next}px`);
-      pendingRightPanelWidthRef.current = next;
+      pendingRightPanelWidthRef.current = clampRightPanelWidth(startWidth - (ev.clientX - startX) / uiScale);
+      if (frame === null) frame = requestAnimationFrame(applyWidth);
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      cancelFrame();
+      applyWidth();
       rightResizeHandlersRef.current = null;
       setRightPanelResizing(false);
       // Commit the final width so state and the persisted value agree with
@@ -920,7 +1079,7 @@ export function AppShell({ appName }: { appName: string }) {
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
     pendingRightPanelWidthRef.current = startWidth;
-    rightResizeHandlersRef.current = { onMove, onUp };
+    rightResizeHandlersRef.current = { onMove, onUp, cancelFrame };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   }, [isMobile]);
@@ -932,6 +1091,7 @@ export function AppShell({ appName }: { appName: string }) {
     if (!handlers) return;
     window.removeEventListener("mousemove", handlers.onMove);
     window.removeEventListener("mouseup", handlers.onUp);
+    handlers.cancelFrame();
     rightResizeHandlersRef.current = null;
     document.body.style.cursor = "";
     document.body.style.userSelect = "";
@@ -1027,7 +1187,7 @@ export function AppShell({ appName }: { appName: string }) {
     onRightOpenChange: setRightPanelOpen,
   });
   const pendingRightPanelWidthRef = useRef<number | null>(null);
-  const rightResizeHandlersRef = useRef<{ onMove: (ev: MouseEvent) => void; onUp: () => void } | null>(null);
+  const rightResizeHandlersRef = useRef<{ onMove: (ev: MouseEvent) => void; onUp: () => void; cancelFrame: () => void } | null>(null);
   useEffect(() => {
     setRightPanelWidth(loadRightPanelWidth());
   }, []);
@@ -1080,18 +1240,23 @@ export function AppShell({ appName }: { appName: string }) {
 
   // Same @mention format as the chat input's @ autocomplete, so the agent's
   // read tool resolves it the same way (it strips the @ prefix).
+  const insertMention = useCallback((text: string) => {
+    if (childId && selectedSession) router.replace(sessionNavigationUrl(selectedSession));
+    chatInputRef.current?.insertText(text);
+  }, [childId, selectedSession, router]);
+
   const handleAtMention = useCallback((relativePath: string, isDir: boolean) => {
-    chatInputRef.current?.insertText(buildAtMentionText(relativePath, isDir));
-  }, []);
+    insertMention(buildAtMentionText(relativePath, isDir));
+  }, [insertMention]);
 
   const handleAtMentions = useCallback((relativePaths: string[]) => {
     const mentions = buildFileAtMentionsText(relativePaths);
-    if (mentions) chatInputRef.current?.insertText(mentions);
-  }, []);
+    if (mentions) insertMention(mentions);
+  }, [insertMention]);
 
   const handleFileLineMention = useCallback((relativePath: string, startLine: number, endLine: number) => {
-    chatInputRef.current?.insertText(buildFileLineMentionText(relativePath, startLine, endLine));
-  }, []);
+    insertMention(buildFileLineMentionText(relativePath, startLine, endLine));
+  }, [insertMention]);
 
   const initialSessionId = initialNavigation.sessionId;
   const [activeCwd, setActiveCwd] = useState<string | null>(null);
@@ -1154,7 +1319,7 @@ export function AppShell({ appName }: { appName: string }) {
       if (selectedSession?.poolId === project.poolId && selectedSession.projectId === project.projectId) return;
       if (newSessionPoolProject?.poolId === project.poolId && newSessionPoolProject.projectId === project.projectId) return;
       setNewSessionPoolProject(project);
-      setNewSessionCreation({ id: crypto.randomUUID() });
+      setNewSessionCreation({ id: randomUUID() });
       setNewSessionCwd(null);
       setNewSessionHostId(undefined);
       setSelectedSession(null);
@@ -1194,7 +1359,7 @@ export function AppShell({ appName }: { appName: string }) {
       return prev;
     });
     setNewSessionHostId(remoteHostId(hostId));
-    setNewSessionCreation({ id: crypto.randomUUID() });
+    setNewSessionCreation({ id: randomUUID() });
     setSessionKey((k) => k + 1);
     setBranchTree([]);
     setBranchActiveLeafId(null);
@@ -1204,7 +1369,7 @@ export function AppShell({ appName }: { appName: string }) {
     router.replace("/");
   }, [router, selectedSession, newSessionPoolProject]);
 
-  const handleSelectSession = useCallback((session: SessionInfo, isRestore = false) => {
+  const handleSelectSession = useCallback((session: SessionInfo, isRestore = false, subagentId?: string) => {
     // Re-picking the already-open session (sidebar double-click, palette
     // re-select, notification click) must not bump sessionKey: that remounts
     // ChatWindow, reconnects SSE, and drops the mid-run streaming view.
@@ -1213,9 +1378,15 @@ export function AppShell({ appName }: { appName: string }) {
     // without remounting the chat or disturbing its draft.
     if (isMobile && !isRestore) {
       setSidebarOpen(false);
-      requestAnimationFrame(() => chatInputRef.current?.focus());
+      if (!subagentId) requestAnimationFrame(() => chatInputRef.current?.focus());
     }
-    if (!isRestore && session.id === selectedSession?.id) return;
+    if (!isRestore && selectedSession && sameSessionTarget(session, selectedSession)) {
+      if (childId !== subagentId) {
+        setActiveTopPanel(null);
+        router.replace(sessionNavigationUrl(session, subagentId));
+      }
+      return;
+    }
     setNewSessionCwd(null);
     setNewSessionPoolProject(null);
     setSelectedSession(session);
@@ -1223,6 +1394,7 @@ export function AppShell({ appName }: { appName: string }) {
     setSystemPrompt(null);
     setSystemPromptLoading(false);
     setInitialSessionRestored(true);
+    if (subagentId) setActiveTopPanel(null);
     if (isRestore) {
       // Suppress the redundant sessionKey bump that would come from the
       // onCwdChange effect firing after setSelectedCwd in the sidebar. We
@@ -1233,15 +1405,32 @@ export function AppShell({ appName }: { appName: string }) {
     }
     // Skip router.replace when restoring from the URL: the param is already correct.
     if (!isRestore) {
-      router.replace(`?session=${encodeURIComponent(session.id)}`);
+      router.replace(sessionNavigationUrl(session, subagentId));
     }
-  }, [router, isMobile, selectedSession?.id]);
+  }, [router, isMobile, selectedSession, childId]);
+
+  const selectChild = useCallback((subagent: SubagentInfo | null) => {
+    if (!selectedSession) return;
+    setActiveTopPanel(null);
+    setSettingsTab(null);
+    if (isCompactOverlay) setSidebarOpen(false);
+    router.replace(sessionNavigationUrl(selectedSession, subagent?.id));
+  }, [selectedSession, isCompactOverlay, router]);
+
+  // Close one session tab: forget it here only, never delete the session.
+  // Closing the selected tab shows its neighbour (picked by SessionTabs), or
+  // the empty state when it was the last tab.
+  const handleCloseSessionTab = useCallback((tab: SessionTab, next: SessionInfo | null) => {
+    setOpenSessionTabs((prev) => prev.filter((entry) => !(entry.id === tab.id && (entry.hostId ?? "local") === (tab.hostId ?? "local"))));
+    if (next) handleSelectSession(next);
+    else if (selectedSession?.id === tab.id) setSelectedSession(null);
+  }, [handleSelectSession, selectedSession?.id]);
 
   const handleNewSession = useCallback((creationId: string, cwd: string | null, hostId?: string, project?: ManagedProject, initialization?: string) => {
     setSettingsTab(null);
     setSelectedSession(null);
     const target = project ?? (cwd === activeCwd ? activePoolProject : null);
-    setNewSessionCreation({ id: creationId || crypto.randomUUID(), initialization });
+    setNewSessionCreation({ id: creationId || randomUUID(), initialization });
     setNewSessionPoolProject(target?.poolId ? target : null);
     setNewSessionCwd(target?.poolId ? null : cwd);
     setNewSessionHostId(target?.poolId ? undefined : remoteHostId(hostId));
@@ -1274,27 +1463,29 @@ export function AppShell({ appName }: { appName: string }) {
   const navViewVersionRef = useRef(0);
   const navSessionId = selectedSession?.id ?? null;
   const navSessionCwd = selectedSession?.cwd ?? null;
+  const navHostId = navSessionId ? remoteHostId(selectedSession?.hostId) : newSessionHostId;
   useEffect(() => {
     navViewVersionRef.current += 1;
     recordNavigationView({
       sessionId: navSessionId,
+      ...(childId ? { subagentId: childId } : {}),
       cwd: navSessionId ? navSessionCwd : newSessionCwd,
-      ...(!navSessionId && newSessionHostId ? { hostId: newSessionHostId } : {}),
+      ...(navHostId ? { hostId: navHostId } : {}),
       ...(!navSessionId && newSessionPoolProject ? { poolId: newSessionPoolProject.poolId, projectId: newSessionPoolProject.projectId } : {}),
       ...(!navSessionId ? { creationId: newSessionCreationId } : {}),
       ...(!navSessionId && newSessionPoolProject && newSessionCreation.initialization ? { initialization: newSessionCreation.initialization } : {}),
     });
-  }, [navSessionId, navSessionCwd, newSessionCwd, newSessionHostId, newSessionPoolProject, newSessionCreation, newSessionCreationId, recordNavigationView]);
+  }, [navSessionId, navSessionCwd, navHostId, childId, newSessionCwd, newSessionPoolProject, newSessionCreation, newSessionCreationId, recordNavigationView]);
 
   // Resolves a history entry's session id against the live list. `null`
   // means the id is gone (entry should be dropped); "unavailable" means the
   // list itself could not be fetched (keep the entry, abort this navigation).
-  const fetchSessionForNavigation = useCallback(async (sessionId: string): Promise<SessionInfo | null | "unavailable"> => {
+  const fetchSessionForNavigation = useCallback(async (sessionId: string, hostId?: string): Promise<SessionInfo | null | "unavailable"> => {
     try {
       const res = await fetch(`/api/sessions?id=${encodeURIComponent(sessionId)}`);
       if (!res.ok) return "unavailable";
       const data = (await res.json()) as { sessions?: SessionInfo[] };
-      return data.sessions?.find((s) => s.id === sessionId) ?? null;
+      return data.sessions?.find((session) => sameSessionTarget(session, { id: sessionId, hostId })) ?? null;
     } catch {
       return "unavailable";
     }
@@ -1314,17 +1505,17 @@ export function AppShell({ appName }: { appName: string }) {
         else navigationHistory.commitForward();
         const project = entry.poolId ? workspaceOptions.projects.find((candidate) => candidate.poolId === entry.poolId && candidate.projectId === entry.projectId) : undefined;
         if (entry.poolId && !project) { toast.error(translate("errors.generic")); return; }
-        handleNewSession(entry.creationId ?? crypto.randomUUID(), entry.cwd, entry.hostId, project, entry.initialization);
+        handleNewSession(entry.creationId ?? randomUUID(), entry.cwd, entry.hostId, project, entry.initialization);
         return;
       }
       const versionAtPress = navViewVersionRef.current;
-      const session = await fetchSessionForNavigation(entry.sessionId);
+      const session = await fetchSessionForNavigation(entry.sessionId, entry.hostId);
       if (navViewVersionRef.current !== versionAtPress) return; // user moved on: do nothing
       if (session === "unavailable") return; // list fetch failed: keep the entry, try again next press
       if (session) {
         if (direction === -1) navigationHistory.commitBack();
         else navigationHistory.commitForward();
-        handleSelectSession(session, false);
+        handleSelectSession(session, false, entry.subagentId);
         return;
       }
       if (direction === -1) navigationHistory.dropPeekedBack();
@@ -1357,7 +1548,7 @@ export function AppShell({ appName }: { appName: string }) {
 
   // Global keyboard shortcuts (handles Esc, Ctrl+Alt+N etc.)
   useGlobalKeyboardShortcuts({
-    onNewSession: (cwd: string) => handleNewSession(crypto.randomUUID(), activePoolProject ? null : cwd, activeHostId, activePoolProject ?? undefined),
+    onNewSession: (cwd: string) => handleNewSession(randomUUID(), activePoolProject ? null : cwd, activeHostId, activePoolProject ?? undefined),
     onNavigateBack: handleNavigateBack,
     onNavigateForward: handleNavigateForward,
     activeCwd: activePoolProject ? projectIdentity(activePoolProject) : activeCwd,
@@ -1368,13 +1559,14 @@ export function AppShell({ appName }: { appName: string }) {
   // server-computed projectRoot, which the same-project check in
   // handleCwdChange relies on. Hydrate it from the session list so switching
   // worktrees right after creating a session doesn't close the chat.
-  const hydrateSelectedSession = useCallback((sessionId: string) => {
+  const hydrateSelectedSession = useCallback((sessionId: string, hostId?: string) => {
+    const target = { id: sessionId, hostId };
     void fetch("/api/sessions")
       .then((r) => (r.ok ? (r.json() as Promise<{ sessions: SessionInfo[] }>) : null))
       .then((d) => {
-        const full = d?.sessions.find((s) => s.id === sessionId);
+        const full = findSessionTarget(d?.sessions ?? [], target);
         if (!full) return;
-        setSelectedSession((prev) => (prev && prev.id === sessionId && (!prev.projectRoot || prev.path === "") ? full : prev));
+        setSelectedSession((prev) => (prev && sameSessionTarget(prev, target) && (!prev.projectRoot || prev.path === "") ? full : prev));
       })
       .catch(() => {});
   }, []);
@@ -1385,35 +1577,37 @@ export function AppShell({ appName }: { appName: string }) {
     setNewSessionPoolProject(null);
     setSelectedSession(session);
     setRefreshKey((k) => k + 1);
-    hydrateSelectedSession(session.id);
-    router.replace(`?session=${encodeURIComponent(session.id)}`);
+    hydrateSelectedSession(session.id, session.hostId);
+    router.replace(sessionNavigationUrl(session));
   }, [router, hydrateSelectedSession]);
 
   const handleSessionMoved = useCallback((oldId: string, newId: string) => {
     if (activeSessionIdRef.current !== oldId) return;
+    const hostId = activeSelectedSessionHostId;
     activeSessionIdRef.current = newId;
-    setSelectedSession((current) => current?.id === oldId ? { ...current, id: newId, path: "" } : current);
+    activeSessionTargetRef.current = { id: newId, hostId };
+    setSelectedSession((current) => current && sameSessionTarget(current, { id: oldId, hostId }) ? { ...current, id: newId, path: "" } : current);
     setRefreshKey((key) => key + 1);
-    hydrateSelectedSession(newId);
+    hydrateSelectedSession(newId, hostId);
     // This is the same conversation. Preserve ChatWindow's run/edit fences
     // and its mounted composer, including unfinished attachments and audio.
-    router.replace(`?session=${encodeURIComponent(newId)}`);
-  }, [router, hydrateSelectedSession]);
+    router.replace(sessionNavigationUrl({ id: newId, hostId }, childId));
+  }, [router, hydrateSelectedSession, activeSelectedSessionHostId, childId]);
 
   const handleAgentEnd = useCallback(() => {
     setRefreshKey((k) => k + 1);
     setExplorerRefreshKey((k) => k + 1);
   }, []);
 
-  // Notification clicks name a session id; the session list carries its cwd
-  // and project, which selecting needs. When the list cannot be read (the
-  // sign-in expired), load the session URL: sign-in carries it through.
-  const openSessionById = useCallback((sessionId: string) => {
+  // Session links and notification clicks name a session id; links may also
+  // carry its host so copied IDs on different machines stay distinct.
+  const openSessionById = useCallback((sessionId: string, hostId?: string) => {
     window.focus();
     // On narrow screens the file panel covers the chat it is about to show.
     if (isCompactOverlay) setRightPanelOpen(false);
     // A full load (not router navigation) so an expired sign-in reaches proxy.ts and the login page.
-    const sessionUrl = new URL(`/?session=${encodeURIComponent(sessionId)}`, window.location.origin).href;
+    const query = `/?session=${encodeURIComponent(sessionId)}${hostId ? `&host=${encodeURIComponent(hostId)}` : ""}`;
+    const sessionUrl = new URL(query, window.location.origin).href;
     void fetch("/api/sessions")
       .then((r) => {
         if (!r.ok) {
@@ -1421,7 +1615,8 @@ export function AppShell({ appName }: { appName: string }) {
           return;
         }
         return (r.json() as Promise<{ sessions: SessionInfo[] }>).then((d) => {
-          const session = d.sessions.find((s) => s.id === sessionId);
+          const session = d.sessions.find((candidate) => candidate.id === sessionId
+            && (!hostId || (candidate.hostId ?? "local") === hostId));
           if (session) handleSelectSession(session);
           else toast.error(translate("notifications.sessionNotFound"));
         });
@@ -1429,12 +1624,13 @@ export function AppShell({ appName }: { appName: string }) {
       .catch(() => window.location.assign(sessionUrl));
   }, [handleSelectSession, isCompactOverlay]);
 
-  // Full-page Settings hides the chat, so its session counts as not viewed.
-  useNotifications({ sessionId: settingsTab ? null : selectedSession?.id ?? null, locale, onOpenSession: openSessionById });
+  // Full-page Settings and a subagent view hide the chat, so its session counts as not viewed.
+  useNotifications({ sessionId: settingsTab || childId ? null : selectedSession?.id ?? null, locale, onOpenSession: openSessionById });
 
   const handleAutoName = useCallback(async () => {
-    const sessionId = selectedSession?.id;
-    if (!sessionId || autoNameStatus.kind === "naming") return;
+    if (!activeSelectedSessionId || autoNameStatus.kind === "naming") return;
+    const sessionId = activeSelectedSessionId;
+    const sessionTarget = { id: sessionId, hostId: activeSelectedSessionHostId };
     clearTimeout(autoNameTimerRef.current);
     setActiveTopPanel(null);
     setAutoNameStatus({ kind: "naming" });
@@ -1449,24 +1645,24 @@ export function AppShell({ appName }: { appName: string }) {
       }
 
       const title = body.title.trim();
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (!activeSessionTargetRef.current || !sameSessionTarget(activeSessionTargetRef.current, sessionTarget)) return;
       setRefreshKey((key) => key + 1);
-      setSelectedSession((current) => current?.id === sessionId ? { ...current, name: title } : current);
+      setSelectedSession((current) => current && sameSessionTarget(current, sessionTarget) ? { ...current, name: title } : current);
       setSessionStats((current) => current?.sessionId === sessionId ? { ...current, sessionName: title } : current);
       setAutoNameStatus({ kind: "success" });
       autoNameTimerRef.current = setTimeout(() => setAutoNameStatus({ kind: "idle" }), 1800);
     } catch (error) {
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (!activeSessionTargetRef.current || !sameSessionTarget(activeSessionTargetRef.current, sessionTarget)) return;
       const message = error instanceof Error ? error.message : String(error);
       setAutoNameStatus({ kind: "error", message });
       autoNameTimerRef.current = setTimeout(() => setAutoNameStatus({ kind: "idle" }), 5000);
     }
-  }, [autoNameStatus.kind, selectedSession?.id]);
+  }, [autoNameStatus.kind, activeSelectedSessionId, activeSelectedSessionHostId]);
 
   useEffect(() => {
     clearTimeout(autoNameTimerRef.current);
     setAutoNameStatus({ kind: "idle" });
-  }, [selectedSession?.id]);
+  }, [activeSelectedSessionId, activeSelectedSessionHostId]);
 
   const handleExplorerRefresh = useCallback(() => {
     setExplorerRefreshing(true);
@@ -1478,6 +1674,7 @@ export function AppShell({ appName }: { appName: string }) {
   }, []);
 
   const handleSessionForked = useCallback((newSessionId: string) => {
+    const hostId = activeSelectedSessionHostId;
     setRefreshKey((k) => k + 1);
     setSessionKey((k) => k + 1);
     setNewSessionCwd(null);
@@ -1489,20 +1686,21 @@ export function AppShell({ appName }: { appName: string }) {
       // fork shows up immediately instead of waiting for a refresh.
       path: "",
     }));
-    hydrateSelectedSession(newSessionId);
-    router.replace(`?session=${encodeURIComponent(newSessionId)}`);
-  }, [router, hydrateSelectedSession]);
+    hydrateSelectedSession(newSessionId, hostId);
+    router.replace(sessionNavigationUrl({ id: newSessionId, hostId }));
+  }, [router, hydrateSelectedSession, activeSelectedSessionHostId]);
 
   const handleSessionDeleted = useCallback((sessionId: string) => {
     // The composer for this session can never be reopened, so its draft would
     // otherwise keep the exit guard armed for unreachable content.
     clearDraft(sessionId);
+    setOpenSessionTabs((prev) => prev.filter((tab) => tab.id !== sessionId));
     setRefreshKey((k) => k + 1);
     if (selectedSession?.id === sessionId) {
       const cwd = selectedSession.cwd;
       setSelectedSession(null);
       setNewSessionCwd(selectedSession.poolId ? null : cwd ?? null);
-      setNewSessionCreation({ id: crypto.randomUUID() });
+      setNewSessionCreation({ id: randomUUID() });
       setNewSessionPoolProject(selectedSession.poolId ? workspaceOptions.projects.find((project) => project.poolId === selectedSession.poolId && project.projectId === selectedSession.projectId) ?? null : null);
       setNewSessionHostId(remoteHostId(selectedSession.hostId));
       setSessionKey((k) => k + 1);
@@ -1616,8 +1814,8 @@ export function AppShell({ appName }: { appName: string }) {
     if (pendingCrossHostToolsRef.current.has(key)) return;
     const controller = new AbortController();
     pendingCrossHostToolsRef.current.set(key, controller);
-    // Full-page Settings hides the chat, so its session counts as not viewed.
-    const viewing = () => call.sessionId === activeSessionIdRef.current && !activeSettingsTabRef.current;
+    // Full-page Settings and a shown subagent hide the chat, so its session counts as not viewed.
+    const viewing = () => call.sessionId === activeSessionIdRef.current && !activeSettingsTabRef.current && !childIdRef.current;
 
     try {
       const { text, isError } = await runHostTool(call.toolName, call.arguments, {
@@ -1763,11 +1961,15 @@ export function AppShell({ appName }: { appName: string }) {
 
   const handleViewFullHistory = useCallback(() => {
     if (!selectedSession) return;
-    window.open(
-      `/api/sessions/${encodeURIComponent(selectedSession.id)}/export?inline=1`,
-      "_blank",
-      "noopener,noreferrer",
-    );
+    // Exports are always served as attachments (stored-XSS hardening: omp
+    // embeds transcript HTML unescaped), so download the file instead of
+    // opening it in a tab.
+    const link = document.createElement("a");
+    link.href = `/api/sessions/${encodeURIComponent(selectedSession.id)}/export`;
+    link.download = "";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }, [selectedSession]);
 
   // Show chat area if a session is selected, or if we have a cwd to start a new session in
@@ -1906,10 +2108,13 @@ export function AppShell({ appName }: { appName: string }) {
   const sidebarContent = (
     <SessionSidebar
       selectedSessionId={selectedSession?.id ?? null}
+      subagent={openChild}
+      onSelectSubagent={selectChild}
       optimisticSession={selectedSession?.path === "" ? selectedSession : null}
       onSelectSession={handleSelectSession}
       onNewSession={handleNewSession}
       initialSessionId={initialSessionId}
+      initialSessionHostId={initialNavigation.hostId}
       skipInitialProjectSelection={initialNavigation.requestedCwd !== null}
       onInitialRestoreDone={handleInitialRestoreDone}
       refreshKey={refreshKey}
@@ -1972,7 +2177,7 @@ export function AppShell({ appName }: { appName: string }) {
           // useAgentSession refuses to start — every send a silent no-op.
           // Fall back to the server's default cwd (~/omp-cwd-<date>) instead.
           if (activeCwd || activePoolProject) {
-            handleNewSession(crypto.randomUUID(), activeCwd, activeHostId, activePoolProject ?? undefined);
+            handleNewSession(randomUUID(), activeCwd, activeHostId, activePoolProject ?? undefined);
             return;
           }
           const targetHost = currentHostId ?? LOCAL_HOST_ID;
@@ -1986,7 +2191,7 @@ export function AppShell({ appName }: { appName: string }) {
             })
             .then((data) => {
               if (!data.cwd) throw new Error("Empty cwd returned");
-              if (navViewVersionRef.current === sourceVersion) handleNewSession(crypto.randomUUID(), data.cwd, targetHost);
+              if (navViewVersionRef.current === sourceVersion) handleNewSession(randomUUID(), data.cwd, targetHost);
             })
             .catch(() => toast.error(translate("errors.generic")));
         }}
@@ -2202,7 +2407,7 @@ export function AppShell({ appName }: { appName: string }) {
                 >
                   <Command size={16} strokeWidth={1.8} aria-hidden="true" />
                 </button>
-            {showChat && (
+            {showChat && !childId && (
               <>
                 <div className="shell-toolbar-divider" aria-hidden="true" />
                 <button
@@ -2379,7 +2584,7 @@ export function AppShell({ appName }: { appName: string }) {
                   >
                     {sessionTitle}
                   </span>
-                  {selectedSession && (
+                  {selectedSession && !childId && (
                     <button
                       type="button"
                       onClick={() => void handleAutoName()}
@@ -2439,6 +2644,10 @@ export function AppShell({ appName }: { appName: string }) {
               className="shell-topbar-metrics"
               style={{
                 flex: "0 1 calc(10ch + 33px)",
+                // Inline-size containment zeroes the content width, so without an
+                // explicit width the right group sizes this box to 0 and the
+                // `topbar-speed` container query hides the pill even with room to spare.
+                width: "calc(10ch + 33px)",
                 minWidth: 0,
                 fontSize: 11,
                 fontFamily: "var(--font-mono)",
@@ -2529,12 +2738,24 @@ export function AppShell({ appName }: { appName: string }) {
 
         </div>
 
-        {/* Chat content */}
-        <div style={{ flex: 1, overflow: "hidden", position: "relative" }}>
+        {/* Chat content: flex column so the chat fills only the space left
+            below SessionTabs (h-full pushed the composer off-screen). */}
+        <div style={{ flex: 1, minHeight: 0, overflow: "hidden", position: "relative", display: "flex", flexDirection: "column" }}>
+          {openSessionTabs.length > 0 && (
+            <SessionTabs
+              tabs={openSessionTabs}
+              selectedId={selectedSession?.id ?? null}
+              onSelect={handleSelectSession}
+              onClose={handleCloseSessionTab}
+            />
+          )}
           {showChat ? (
             <ChatWindow
               key={sessionKey}
               session={selectedSession}
+              selectedSubagentId={childId}
+              onSelectSubagent={selectChild}
+              onSubagentsChange={onSubagentsChange}
               newSessionCwd={effectiveNewSessionCwd}
               newSessionHostId={newSessionHost}
               newSessionCreationId={effectivePoolProject ? newSessionCreationId : undefined}
@@ -2555,26 +2776,26 @@ export function AppShell({ appName }: { appName: string }) {
                         <span className="new-session-workspace-icon" aria-hidden="true">
                           <Server size={17} strokeWidth={1.8} />
                         </span>
-                        <select
+                        <ThemedSelect
+                          className="workspace-select-trigger"
                           id="new-session-host"
                           value={newSessionGroupKey}
-                          onChange={(event) => {
-                            const matches = workspaceOptions.projects.filter((project) => projectTargetId(project, pools) === event.target.value);
+                          onChange={(key) => {
+                            const matches = workspaceOptions.projects.filter((project) => projectTargetId(project, pools) === key);
                             const first = matches.find((project) => project.poolId) ?? matches[0];
-                            if (!first || event.target.value === newSessionGroupKey) return;
+                            if (!first || key === newSessionGroupKey) return;
                             suppressCwdRef.current = first.path;
                             setActivePoolProject(first.poolId ? first : null);
                             setActiveCwd(first.poolId ? null : first.path);
                             setActiveHostId(first.poolId ? undefined : remoteHostId(first.hostId));
-                            handleNewSession(crypto.randomUUID(), first.poolId ? null : first.path, first.hostId, first);
+                            handleNewSession(randomUUID(), first.poolId ? null : first.path, first.hostId, first);
                           }}
-                        >
-                          {creationTargets.map((target) => (
-                            <option key={target.id} value={target.id} disabled={!workspaceOptions.projects.some((project) => projectTargetId(project, pools) === target.id)}>
-                              {target.label}
-                            </option>
-                          ))}
-                        </select>
+                          options={creationTargets.map((target) => ({
+                            value: target.id,
+                            label: target.label,
+                            disabled: !workspaceOptions.projects.some((project) => projectTargetId(project, pools) === target.id),
+                          }))}
+                        />
                         <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
                       </div>
                     </>
@@ -2586,12 +2807,12 @@ export function AppShell({ appName }: { appName: string }) {
                     <span className="new-session-workspace-icon" aria-hidden="true">
                       <Folder size={17} strokeWidth={1.8} />
                     </span>
-                    <select
+                    <ThemedSelect
+                      className="workspace-select-trigger"
                       id="new-session-workspace"
                       aria-describedby="new-session-workspace-path"
                       value={newSessionWorkspaceValue}
-                      onChange={(event) => {
-                        const key = event.target.value;
+                      onChange={(key) => {
                         if (!key) { openAddProject(true, newSessionGroupKey); return; }
                         const project = hostProjects.find((candidate) => projectIdentity(candidate) === key || (!candidate.poolId && hostProjectKey(candidate.hostId, candidate.path) === key));
                         if (!project) return;
@@ -2599,44 +2820,34 @@ export function AppShell({ appName }: { appName: string }) {
                         setActivePoolProject(project.poolId ? project : null);
                         setActiveCwd(project.poolId ? null : project.path);
                         setActiveHostId(project.poolId ? undefined : remoteHostId(project.hostId));
-                        handleNewSession(crypto.randomUUID(), project.poolId ? null : project.path, project.hostId, project);
+                        handleNewSession(randomUUID(), project.poolId ? null : project.path, project.hostId, project);
                       }}
-                    >
-                      {!effectivePoolProject && effectiveNewSessionCwd && !hostProjects.some((project) => foldedHostProjectKey(project.hostId, project.path) === foldedHostProjectKey(newSessionHost, newSessionProject)) && (
-                        <option value={newSessionWorkspaceValue}>{projectLabel(effectiveNewSessionCwd)}</option>
-                      )}
-                      {hostProjects.map((project) => {
-                        const name = project.alias ?? project.name ?? projectLabel(project.path);
-                        // A member's pinned project: its option names the node.
-                        const node = !project.poolId && projectTargetId(project, pools) !== (project.hostId ?? LOCAL_HOST_ID) ? hosts?.find((host) => host.id === (project.hostId ?? LOCAL_HOST_ID)) : undefined;
-                        return (
-                          <option key={projectIdentity(project)} value={project.poolId ? projectIdentity(project) : hostProjectKey(project.hostId, foldedHostProjectKey(project.hostId, project.path) === foldedHostProjectKey(newSessionHost, newSessionProject) ? effectiveNewSessionCwd ?? project.path : project.path)}>
-                            {node ? t("hosts.projectOnNode", { name, node: hostName(t, node) }) : name}
-                          </option>
-                        );
-                      })}
-                      <option value="">+ {t("projects.add")}</option>
-                    </select>
+                      options={[
+                        ...(!effectivePoolProject && effectiveNewSessionCwd && !hostProjects.some((project) => foldedHostProjectKey(project.hostId, project.path) === foldedHostProjectKey(newSessionHost, newSessionProject))
+                          ? [{ value: newSessionWorkspaceValue, label: projectLabel(effectiveNewSessionCwd) }] : []),
+                        ...hostProjects.map((project) => {
+                          const name = project.alias ?? project.name ?? projectLabel(project.path);
+                          // A member's pinned project: its option names the node.
+                          const node = !project.poolId && projectTargetId(project, pools) !== (project.hostId ?? LOCAL_HOST_ID) ? hosts?.find((host) => host.id === (project.hostId ?? LOCAL_HOST_ID)) : undefined;
+                          return {
+                            value: project.poolId ? projectIdentity(project) : hostProjectKey(project.hostId, foldedHostProjectKey(project.hostId, project.path) === foldedHostProjectKey(newSessionHost, newSessionProject) ? effectiveNewSessionCwd ?? project.path : project.path),
+                            label: node ? t("hosts.projectOnNode", { name, node: hostName(t, node) }) : name,
+                          };
+                        }),
+                        { value: "", label: t("projects.add"), action: true },
+                      ]}
+                    />
                     <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
                   </div>
                   {/* The workspace's worktrees: picking one sets where the new
                       session starts (same switch as the file panel's Worktrees tab). */}
-                  {worktreeCtx && !worktreeCtx.error && worktreeCtx.hostId === newSessionHostKey && worktreeCtx.worktrees.length > 1
+                  {worktreeCtx && !worktreeCtx.error && worktreeCtx.hostId === newSessionHostKey
                     && comparableProjectPath(worktreeCtx.projectRoot) === comparableProjectPath(newSessionProject) && (
                     <div className="new-session-workspace-control">
                       <span className="new-session-workspace-icon" aria-hidden="true">
                         <GitBranch size={17} strokeWidth={1.8} />
                       </span>
-                      <select
-                        aria-label={t("sessionSidebar.switchWorktree")}
-                        aria-describedby="new-session-workspace-path"
-                        value={worktreeCtx.currentPath}
-                        onChange={(event) => worktreeCtx.select(event.target.value)}
-                      >
-                        {worktreeCtx.worktrees.map((wt) => (
-                          <option key={wt.path} value={wt.path}>{wt.branch ?? getFileName(wt.path)}</option>
-                        ))}
-                      </select>
+                      <WorktreePicker ctx={worktreeCtx} aria-label={t("sessionSidebar.switchWorktree")} aria-describedby="new-session-workspace-path" />
                       <ChevronDown className="new-session-workspace-chevron" size={16} strokeWidth={1.8} aria-hidden="true" />
                     </div>
                   )}
@@ -2667,6 +2878,7 @@ export function AppShell({ appName }: { appName: string }) {
               showToolCallsUnfolded={showToolCallsUnfolded}
               expandThinkingByDefault={expandThinkingByDefault}
               hideThinkingBlock={hideThinkingBlock}
+              advisorDefault={advisorDefault}
               searchQuery={chatSearchQuery}
               searchTarget={searchMatchTarget && searchMatchTarget.sessionId === selectedSession?.id ? searchMatchTarget : null}
               onSearchTargetHandled={clearSearchMatchTarget}
@@ -2794,7 +3006,7 @@ export function AppShell({ appName }: { appName: string }) {
 
     </div>
     <LocalDaemonBanner />
-    <AppUpdateDialog open={appUpdateDialogOpen} update={appUpdate} phase={appUpdatePhase} visibleStage={appUpdateVisibleStage} error={appUpdateError} onProceed={() => void proceedWithAppUpdate()} onNotNow={dismissAppUpdate} />
+    <AppUpdateDialog open={appUpdateDialogOpen} update={appUpdate} phase={appUpdatePhase} visibleStage={appUpdateVisibleStage} error={appUpdateError} plan={appUpdatePlan} planStatus={appUpdatePlanStatus} onRefreshPlan={refreshAppUpdatePlan} onCheckStatus={checkStalledAppUpdate} onProceed={(approval) => void proceedWithAppUpdate(approval)} onNotNow={dismissAppUpdate} />
     {archiveBrowserOpen && (
       <ArchiveBrowser
         open={archiveBrowserOpen}
