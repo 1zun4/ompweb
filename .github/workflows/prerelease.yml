@@ -39,8 +39,26 @@ jobs:
           cache: npm
 
       - run: npm ci
+      # The omp runner every binary bundles and records: the newest published release of the fork (ompweb-dev/oh-my-pi,
+      # which builds and releases it) that attaches every platform's runner and whose ompweb-omp.json names this ompweb's
+      # RUNNER_PROTOCOL, written into omp-runner.json here (the binaries bake it in; not committed back). None fails the
+      # release. The build below downloads each platform's runner (SHA-256-checked) from it.
+      - name: Pin the newest omp runner of the fork
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          npx bun scripts/fetch-runner.ts --latest linux-x64
+          echo "OMP_TAG=$(node -p 'require("./omp-runner.json").tag')" >> "$GITHUB_ENV"
       - run: npm run build
+      - name: Pin the binary release identity
+        run: |
+          now=$(date -u +%s)
+          echo "RELEASE_TITLE=$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$(date -u -d "@$now" +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=10 "$SHA")" >> "$GITHUB_ENV"
       - name: Build the release binaries
+        env:
+          OMP_WEB_RELEASE_TAG: ${{ env.RELEASE_TAG }}
         run: sh scripts/build-release-binaries.sh
       - run: npm run smoke -- --binary release/ompweb-linux-x64/ompweb
 
@@ -48,12 +66,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          now=$(date -u +%s)
-          title=$(date -u -d "@$now" +%Y-%m-%dT%H:%M:%SZ)
-          tag=$(date -u -d "@$now" +%Y%m%dT%H%M%SZ)-$(git rev-parse --short=10 "$SHA")
+          title="$RELEASE_TITLE"
+          tag="$RELEASE_TAG"
           subject=$(git log -1 --format=%s "$SHA")
           # A draft first, so a failed upload never leaves a published prerelease missing archives.
           gh release create "$tag" release/ompweb-*.tar.gz release/ompweb-*.zip \
             --repo "$GITHUB_REPOSITORY" --target "$SHA" --draft --prerelease --title "$title" \
-            --notes "Binaries built from $GITHUB_REPOSITORY@$SHA ($subject). Not a release: no npm package, no update notice."
+            --notes "Binaries built from $GITHUB_REPOSITORY@$SHA ($subject), omp: ompweb-dev/oh-my-pi $OMP_TAG. Not a release: no npm package, no update notice."
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false

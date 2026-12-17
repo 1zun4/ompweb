@@ -59,16 +59,19 @@ export async function register(): Promise<void> {
     }
   })();
 
-  // Add this server's local daemon link without moving any existing production link.
+  // Prepare this server's local link, then start this machine's host unless one already answers. Background: a cold
+  // start takes seconds and boot must not wait on it; a failure is logged, never reported as an online host.
   if (process.env.NODE_ENV !== "development") {
-    try {
-      const { ensureLocalHostLink, localLinkUrl } = await import("@/lib/hosts/local-bootstrap");
-      const target = localLinkUrl();
-      if ("url" in target) await ensureLocalHostLink({ url: target.url });
-      else console.warn(`[omp-web] local daemon link skipped: ${target.skip}`);
-    } catch (error) {
-      console.warn(`[omp-web] local daemon link not prepared: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    void (async () => {
+      try {
+        const { ensureLocalHostDaemon } = await import("@/lib/hosts/local-daemon-start");
+        const result = await ensureLocalHostDaemon();
+        if (result.skipped) console.warn(`[omp-web] local daemon not started: ${result.skipped}`);
+        else console.log(`[omp-web] local daemon ${result.started ? "started" : "already running"} (pid ${result.pid ?? "unknown"})`);
+      } catch (error) {
+        console.warn(`[omp-web] local daemon not started: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    })();
   }
 
   // Each host daemon deletes sent uploads after the configured number of days: tell it the setting whenever it links.
@@ -104,6 +107,22 @@ export async function register(): Promise<void> {
     startOutbox();
   } catch (error) {
     console.warn(`[omp-web] message outbox not started: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  // GitHub watches post their updates through that outbox, so they start after it (lib/github/watcher.ts).
+  try {
+    const { startGithubWatcher } = await import("@/lib/github/watcher");
+    startGithubWatcher();
+  } catch (error) {
+    console.warn(`[omp-web] github watcher not started: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  // A conversation omp moves to a new session id keeps its pin (lib/session-pin-registry.ts).
+  try {
+    const [{ onSessionMove }, { moveSessionPin }] = await Promise.all([import("@/lib/rpc-manager"), import("@/lib/session-pin-registry")]);
+    onSessionMove(moveSessionPin);
+  } catch (error) {
+    console.warn(`[omp-web] session pins do not follow moves: ${error instanceof Error ? error.message : String(error)}`);
   }
 
   // Crash/stall journal: a long-running server that dies or wedges while the

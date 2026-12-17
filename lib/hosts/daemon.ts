@@ -8,21 +8,28 @@ import { ProjectPathError } from "../project-registry";
 import { isValidSessionId } from "../session-file-references-core";
 import { isRecord } from "../type-guards";
 import { sampleHostCapacity } from "./capacity";
+import { sampleHostResources } from "./resources";
 import type { HostControlCommand, HostControlStatus } from "./host-control";
 import { readHostLinks, readHostLogin, type HostLink } from "./host-login";
 import { DaemonLink, dialable, nextRedialDelay } from "./daemon-link";
+import { DaemonMaintenance } from "./daemon-maintenance";
+import { MAINTENANCE_API_VERSION, type MaintenanceOp } from "./maintenance-protocol";
 import { ChannelTable } from "./daemon-channels";
 import { credentialsEnv, serverFetch, startBrokerForwarder } from "./daemon-broker";
 import { createClusterConfig } from "./daemon-cluster-config";
 import { runOmpCli } from "../omp/plugins-cli";
 import { HostResumeTracker, type HostResumeEntry } from "./host-resume";
-import type { SpawnRequest } from "./host";
-import { CLUSTER_CONFIG_SINCE_VERSION, CONFIG_VERSION_RE, CREATION_ID_RE, encodeLine, HostOpError, isHostOp, LINK_LIMITS, LINK_PROTOCOL_VERSION, SESSION_OP_PARAMS, type DownMessage, type OpenChannelRequest, type UnknownMessage } from "./link-protocol";
+import { recordSessionCwd } from "./session-cwds";
+import { SessionWakes } from "./session-wakes";
+import type { SessionInfo } from "../types";
+import { CONFIG_VERSION_RE, CREATION_ID_RE, encodeLine, HostOpError, isHostOp, LINK_LIMITS, LINK_PROTOCOL_VERSION, SESSION_OP_PARAMS, type DownMessage, type OpenChannelRequest, type UnknownMessage } from "./link-protocol";
 import { localHost, resolveSpawnCwdResult } from "./local-host";
+import { listenHostSocket, type HostSocket } from "./omp-socket";
 import { sessionOps } from "./session-ops";
 import packageJson from "../../package.json";
-import { checkHostUpdates, configureHostUpdateSafety, getHostUpdateOperation, HostUpdateError, startHostUpdate } from "./updates";
-import type { HostUpdateCompatibility, HostUpdateOperation } from "./update-types";
+import { acknowledgeHostUpdateReceipt, checkHostUpdates, configureHostUpdateSafety, getHostUpdateOperation, hostUpdateBlocksNewWork, HostUpdateError, startHostUpdate } from "./updates";
+import type { HostUpdateCompatibility, HostUpdateOperation, HostUpdateRequest } from "./update-types";
+import { validateApprovedReleasePin } from "./update-worker";
 import { UploadRetention } from "./upload-retention";
 import { StagedUploads, UPLOAD_SWEEP_INTERVAL_MS } from "./uploads";
 import { isWorkspaceOp, WORKSPACE_OP_PARAMS } from "../workspace-types";
@@ -66,6 +73,16 @@ function updateCompatibility(value: unknown): HostUpdateCompatibility {
   return { min: Number(value.min), max: Number(value.max) };
 }
 
+/** An `updateSoftware` request's optional parts. `force` here is the explicit approval to end this host's sessions (a `checkUpdates` `force` only refreshes caches). */
+function updateRequest(args: Record<string, unknown>): HostUpdateRequest {
+  if (args.force !== undefined && typeof args.force !== "boolean") throw new HostOpError(400, "invalid_request", "force must be a boolean");
+  if (args.operationId !== undefined && typeof args.operationId !== "string") throw new HostOpError(400, "invalid_request", "operationId must be a string");
+  if (args.requireReleasePin !== undefined && typeof args.requireReleasePin !== "boolean" || args.requireReleasePin && !args.releasePin) throw new HostOpError(400, "invalid_request", "Missing approved release pin");
+  if (args.phase !== undefined && !["prepare", "commit", "cancel"].includes(String(args.phase))) throw new HostOpError(400, "invalid_request", "Invalid coordinated update phase");
+  const releasePin = args.releasePin === undefined ? undefined : validateApprovedReleasePin(args.releasePin);
+  return { force: args.force === true, operationId: args.operationId, targetCompatibility: args.targetCompatibility === undefined ? undefined : updateCompatibility(args.targetCompatibility), releasePin, requireReleasePin: args.requireReleasePin as boolean | undefined, phase: args.phase as HostUpdateRequest["phase"] };
+}
+
 /** Whether `command` names an executable: a path as given, else a name on PATH (with PATHEXT's extensions on Windows). */
 async function commandExists(command: string): Promise<boolean> {
   const names = process.platform === "win32" ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";")].map(ext => command + ext) : [command];
@@ -83,13 +100,21 @@ export interface HostDaemon {
   started: Promise<void>;
   control(command: HostControlCommand): HostControlStatus;
 }
-type DaemonOptions = { allowHttp: boolean; url?: string; token?: string; links?: HostLink[] };
+/** `hostSocket`: where omps started from a TUI attach (`hostSocketPath()`); unset, none can. */
+type DaemonOptions = { allowHttp: boolean; url?: string; token?: string; links?: HostLink[]; hostSocket?: string;
+  /** Fetches the omp runner when this install has none (`ensureOmpRunner`); each omp version retry runs it first. */
+  ensureRunner?: () => Promise<unknown>;
+  /** Tests. */ ompVersionRetryMs?: number };
+/** A daemon whose omp version read found nothing reads it again after this, doubling up to OMP_VERSION_RETRY_MAX_MS. */
+const OMP_VERSION_RETRY_MS = 30_000;
+const OMP_VERSION_RETRY_MAX_MS = 5 * 60_000;
 export function runHostDaemon(options: DaemonOptions): HostDaemon {
   const explicit = options.url !== undefined && options.token !== undefined ? [{ url: options.url, token: options.token }] : options.links;
   const initial = explicit ?? readHostLinks();
   for (const link of initial) if (!dialable(link.url, options.allowHttp)) throw new Error("ompweb host needs an https:// server URL (http:// only for loopback, or with --allow-http)");
   const primaryUrl = (explicit?.[0]?.url ?? readHostLogin()?.url ?? initial[0]?.url)?.replace(/\/+$/, "");
   const links = new Map<string, DaemonLink>();
+  const maintenanceLinks = new Map<string, DaemonMaintenance>();
   const ended = new Map<string, string>();
   const services = new Map<string, WorkspaceService>();
   const uploadOwners = new Map<string, { link: DaemonLink; attempt: string }>();
@@ -100,11 +125,13 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   let stopping: Promise<void> | undefined;
   let updateStateWarningLogged = false;
   let reloadTimer: NodeJS.Timeout | undefined;
+  let versionRetry: NodeJS.Timeout | undefined, versionRetryMs = options.ompVersionRetryMs ?? OMP_VERSION_RETRY_MS;
   let drained = process.env.OMP_WEB_HOST_DRAINED === "1";
   let preparationsInFlight = 0, operationsInFlight = 0, nativeUpdatesInFlight = 0;
   const executable = realpathSync(process.execPath);
   const entrypoint = canonicalPath(process.argv[1] || process.execPath) || resolve(process.argv[1] || process.execPath);
   const resume = new HostResumeTracker();
+  const wakes = new SessionWakes({ wake: entry => channels.wake(entry), changed: () => sessionsChanged(), log });
   // A cluster member runs on the master's configuration (spec K3-K6): fetched over the link that asks, with its token.
   // Each link is told whether the configuration this host holds is its server's.
   const config = createClusterConfig({
@@ -135,7 +162,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       let operation: HostUpdateOperation | null = null;
       try { operation = getHostUpdateOperation(); }
       catch (error) { if (!updateStateWarningLogged) log("could not read host update status: " + reason(error)); updateStateWarningLogged = true; }
-      if (operation?.target === "ompweb" && operation.state === "running") throw new HostOpError(409, "host_updating", "This host is updating its daemon; new sessions must wait");
+      if (hostUpdateBlocksNewWork(operation)) throw new HostOpError(409, "host_updating", "This host is updating its daemon; new sessions must wait");
       const resolved = launch.creationId === undefined ? resolveSpawnCwdResult(launch.recordedCwd ?? launch.cwd) : { cwd: launch.cwd, fellBack: false };
       // A sharing session never starts on this host's own logins: no link, or no usable broker, refuses.
       if (launch.credentialsServer !== undefined && !links.has(launch.credentialsServer)) throw new HostOpError(409, "credentials_link_gone", "The web server that shares its credentials with this session is no longer linked to this host");
@@ -162,8 +189,18 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     runningChanged: () => { try { resume.recordRunning(channels.running()); } catch (error) { log("could not save interrupted sessions: " + reason(error)); } },
     sessionsChanged,
     channelsChanged,
+    started: (cwd) => { try { recordSessionCwd(cwd); } catch (error) { log("could not record a session's working directory: " + reason(error)); } },
+    scheduledPrompt: (entry, next) => wakes.update(entry, next),
   });
-  configureHostUpdateSafety(() => drained ? "This host is locally drained for maintenance." : busyReason());
+  const hostSocket: Promise<HostSocket | undefined> = options.hostSocket === undefined ? Promise.resolve(undefined) : listenHostSocket(options.hostSocket, {
+    adopt: async (spawned, launch, sessionId) => {
+      if (stopped) throw new HostOpError(503, "host_stopping", "This host is stopping");
+      if (drained) throw new HostOpError(409, "host_drained", "This host is locally drained for maintenance");
+      return channels.adopt(spawned, launch, sessionId);
+    },
+    log,
+  }).catch(error => { log("omps started from a TUI cannot attach: " + reason(error)); return undefined; });
+  configureHostUpdateSafety(() => drained ? "This host is locally drained for maintenance." : busyReason(), { drained: () => drained, sessions: () => channels.size });
   const uploads = new StagedUploads(ack => {
     const link = uploadAttempts.get(ack.id + ":" + ack.attempt);
     link?.queue({ type: "upload_ack", ...ack }, "up:" + ack.id);
@@ -209,58 +246,72 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       recover();
     }
     return { pid: process.pid, version: packageJson.version, protocol: LINK_PROTOCOL_VERSION,
-      linked: !stopped && [...links.values()].some(link => link.isUp()), drained, executable, entrypoint };
+      linked: !stopped && [...links.values()].some(link => link.isUp()),
+      linkedServers: stopped ? [] : [...links.values()].filter(link => link.isUp()).map(link => link.login.url),
+      drained, executable, entrypoint };
   }
   function reportCapacity(): void {
     if (stopped) return;
     let linked = false;
-    for (const link of links.values()) if (link.version >= 8 && link.isUp()) { linked = true; break; }
+    for (const link of links.values()) if (link.isUp()) { linked = true; break; }
     if (!linked) return;
     const sample = sampleHostCapacity(channels.activeTurns);
-    if (sample) for (const link of links.values()) if (link.version >= 8) link.report({ type: "capacity", sample });
+    if (sample) for (const link of links.values()) link.report({ type: "capacity", sample });
+    if (sampling) return;
+    sampling = true;
+    void sampleHostResources()
+      .then((resources) => { if (!stopped) for (const link of links.values()) link.report({ type: "resources", sample: resources }); })
+      .catch(() => {})
+      .finally(() => { sampling = false; });
   }
+  let sampling = false;
   const capacityTimer = setInterval(reportCapacity, 5_000); capacityTimer.unref?.();
 
   function sessionsChanged(): void {
     localHost.invalidateSessionLists(); invalidateWorkspaceRoots();
-    if (!stopped) for (const link of links.values()) if (link.version >= 7) link.queue({ type: "sessions_changed" }, "sessions");
+    if (!stopped) for (const link of links.values()) link.queue({ type: "sessions_changed" }, "sessions");
   }
   function channelsChanged(ch: string): void {
     if (stopped) return;
-    for (const link of links.values()) if (link.version >= 7 && link.isUp()) {
+    for (const link of links.values()) if (link.isUp()) {
       link.queue({ type: "channels_changed", channels: channels.listing(link) }, ch);
     }
   }
   function electNotifier(): void {
-    const next = [...links.values()].find(link => link.version >= 7 && link.isUp())?.id ?? null;
+    const next = [...links.values()].find(link => link.isUp())?.id ?? null;
     if (next === notifierId) return;
     const old = notifierId; notifierId = next;
-    for (const link of links.values()) if (link.version >= 7 && (link.id === old || link.id === next)) link.queue({ type: "notifier", on: link.id === next }, "notifier");
+    for (const link of links.values()) if (link.id === old || link.id === next) link.queue({ type: "notifier", on: link.id === next }, "notifier");
   }
-  /** Tells each v10 link the configuration state and whether it holds that configuration. */
+  /** Tells each link the configuration state and whether it holds that configuration. */
   function reportConfig(state = config.state()): void {
-    if (!stopped) for (const link of links.values()) if (link.version >= CLUSTER_CONFIG_SINCE_VERSION) link.report({ type: "config_state", state, owned: config.holds(link.login.url) });
+    if (!stopped) for (const link of links.values()) link.report({ type: "config_state", state, owned: config.holds(link.login.url) });
   }
   /** Stops a removed link's workspace service (tracked so shutdown awaits it) and frees its upload ownership so other servers can take those uploads. */
   function dropLink(link: DaemonLink): void {
+    const maintenance = maintenanceLinks.get(link.id); maintenanceLinks.delete(link.id);
+    if (maintenance) {
+      const stop = maintenance.stop().finally(() => stops.delete(stop));
+      stops.add(stop);
+    }
     const service = services.get(link.id); services.delete(link.id);
     if (service) { const stop: Promise<void> = service.stop().catch(error => log("could not stop a workspace service: " + reason(error))).finally(() => stops.delete(stop)); stops.add(stop); }
     for (const [id, owner] of uploadOwners) if (owner.link === link) uploadOwners.delete(id);
     for (const [key, owner] of uploadAttempts) if (owner === link) uploadAttempts.delete(key);
   }
   function makeLink(login: HostLink, primary: boolean): DaemonLink {
-    const link = new DaemonLink(login, "l" + ++linkId, { allowHttp: options.allowHttp, primary, log,
+    const link = new DaemonLink(login, "l" + ++linkId, { allowHttp: options.allowHttp, primary, log, keepOnVersionMismatch: true,
       hello: (link, replay) => encodeLine({ type: "hello", v: link.version, ompVersion, ompwebVersion: packageJson.version,
         workspaceOps: Object.keys(WORKSPACE_OP_PARAMS), platform: process.platform, home: homedir(), autoApproveExtension: localHost.autoApproveExtension(),
         ack: link.ackedDown, channels: channels.listing(link, replay),
-        ...(link.version >= 7 ? { link: { id: link.id, notifier: notifierId === link.id } } : {}) }),
+        link: { id: link.id, notifier: notifierId === link.id } }),
       handleDown,
       onState: (link, up) => {
         if (up) {
           channels.linkUp(link);
           reportCapacity();
-          if (link.version >= CLUSTER_CONFIG_SINCE_VERSION) link.report({ type: "config_state", state: config.state(), owned: config.holds(link.login.url) });
-          if (link.version >= 7) link.queue({ type: "channels_changed", channels: channels.listing(link, false) }, "channels");
+          link.report({ type: "config_state", state: config.state(), owned: config.holds(link.login.url) });
+          link.queue({ type: "channels_changed", channels: channels.listing(link, false) }, "channels");
         } else {
           services.get(link.id)?.onDisconnect();
           channels.linkDown(link);
@@ -285,8 +336,22 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         }
       },
     });
-    services.set(link.id, createWorkspaceService(uploads, (id, epoch, event) => link.queue({ type: "workspace_file", id, epoch, event }, "watch:" + id)));
-    links.set(login.url, link); return link;
+    services.set(link.id, createWorkspaceService(uploads, (id, epoch, event) => link.queue({ type: "workspace_file", id, epoch, event }, "watch:" + id),
+      (action) => channels.holdStarts(action)));
+    links.set(login.url, link);
+    const maintenance = new DaemonMaintenance(login, {
+      hello: () => ({ type: "hello", apiVersion: MAINTENANCE_API_VERSION, protocolVersion: LINK_PROTOCOL_VERSION,
+        ompwebVersion: packageJson.version, ompVersion, platform: process.platform,
+        capabilities: ["status", "listSessions", "checkUpdates", "updateSoftware"] }),
+      handleRequest: (op, args) => runMaintenance(link, op, args),
+      // A staged candidate that awaits its server's cutover acknowledges its operation here, not on the application link.
+      onState: up => { if (up) void acknowledgeHostUpdateReceipt(LINK_PROTOCOL_VERSION); },
+      reload: () => { reconcile(link, true); },
+      log,
+    });
+    maintenanceLinks.set(link.id, maintenance);
+    maintenance.start();
+    return link;
   }
 
   function reconcile(source?: DaemonLink, unauthorized = false): boolean {
@@ -306,7 +371,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     for (const [url, link] of links) {
       const login = wanted.get(url);
       if (login?.token === link.login.token) continue;
-      if (login) { link.rekey(login.token); continue; }
+      if (login) { link.rekey(login.token); maintenanceLinks.get(link.id)?.rekey(login.token); continue; }
       links.delete(url); channels.linkGone(link); dropLink(link); void link.stop();
     }
     for (const login of wanted.values()) {
@@ -316,6 +381,32 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
     }
     // Who holds the configuration follows host.json (holds()): a removed holder hands it to the links that remain.
     reportConfig(); electNotifier(); return source ? links.get(source.login.url) !== source || source.login.token !== previousToken : true;
+  }
+
+  async function runMaintenance(link: DaemonLink, op: MaintenanceOp, args: Record<string, unknown>): Promise<unknown> {
+    if (stopped) throw new HostOpError(503, "host_stopping", "This host is stopping");
+    const update = op === "checkUpdates" || op === "updateSoftware";
+    if (update) nativeUpdatesInFlight++;
+    try {
+      if (op === "status") return {
+        apiVersion: MAINTENANCE_API_VERSION, protocolVersion: LINK_PROTOCOL_VERSION,
+        ompwebVersion: packageJson.version, ompVersion, platform: process.platform,
+        capabilities: ["status", "listSessions", "checkUpdates", "updateSoftware"],
+        workspaceOps: Object.keys(WORKSPACE_OP_PARAMS), sessionProcesses: channels.size,
+        activeTurns: channels.activeTurns, sessions: channels.maintenanceSessions(),
+        drained, busyReason: busyReason(), operation: getHostUpdateOperation(),
+      };
+      if (op === "listSessions") {
+        const states = new Map(channels.maintenanceSessions().map(session => [session.id, session]));
+        return (await sessionOps.listSessions()).map(session => ({
+          id: session.id, title: session.name ?? null, cwd: session.cwd, modified: session.modified,
+          processRunning: states.has(session.id), active: states.get(session.id)?.active ?? false,
+        }));
+      }
+      return await runOp(link, op, args);
+    } finally {
+      if (update) nativeUpdatesInFlight--;
+    }
   }
 
   function handleDown(link: DaemonLink, message: DownMessage | UnknownMessage): void {
@@ -376,7 +467,6 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       return run(...WORKSPACE_OP_PARAMS[op].map(name => args[name]));
     }
     switch (op) {
-      case "spawn": return channels.spawnLegacy(link, args as unknown as SpawnRequest & { ch: string });
       case "open": return channels.open(link, args as unknown as OpenChannelRequest);
       case "close": if (typeof args.ch !== "string") throw new HostOpError(400, "invalid_request", "Invalid channel id"); channels.close(link, args.ch); return {};
       case "editLease": if (typeof args.ch !== "string" || typeof args.on !== "boolean") throw new HostOpError(400, "invalid_request", "Invalid edit lease"); channels.editLease(link, args.ch, args.on); return {};
@@ -391,14 +481,16 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       }
       case "sessionFileExists": return localHost.sessionFileExists(sessionsPath(args.path));
       case "invalidateSessionLists": invalidateWorkspaceRoots(); localHost.invalidateSessionLists(args.path === undefined ? undefined : sessionsPath(args.path)); sessionsChanged(); return;
-      case "checkUpdates":
+      case "checkUpdates": {
         if (args.force !== undefined && typeof args.force !== "boolean") throw new HostOpError(400, "invalid_request", "force must be a boolean");
-        return checkHostUpdates(updateCompatibility(args.compatibility), args.force === true);
+        const releasePin = args.releasePin === undefined ? undefined : validateApprovedReleasePin(args.releasePin);
+        return checkHostUpdates(updateCompatibility(args.compatibility), args.force === true, args.targetCompatibility === undefined ? undefined : updateCompatibility(args.targetCompatibility), releasePin);
+      }
       case "updateSoftware":
         if ((args.target !== "ompweb" && args.target !== "omp") || typeof args.version !== "string") throw new HostOpError(400, "invalid_request", "Invalid host update");
-        return startHostUpdate(args.target, args.version, updateCompatibility(args.compatibility));
+        return startHostUpdate(args.target, args.version, updateCompatibility(args.compatibility), updateRequest(args));
       case "preparePoolProject": {
-        if (getHostUpdateOperation()?.state === "running") throw new HostUpdateError("host_updating", "This host is updating; new project preparation must wait");
+        if (hostUpdateBlocksNewWork(getHostUpdateOperation())) throw new HostUpdateError("host_updating", "This host is updating; new project preparation must wait");
         preparationsInFlight++;
         try { return await sessionOps.preparePoolProject(args.input as Parameters<typeof sessionOps.preparePoolProject>[0]); }
         finally { preparationsInFlight--; }
@@ -432,6 +524,10 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       default: {
         const run = sessionOps[op] as (...params: unknown[]) => Promise<unknown>;
         const result = await run.apply(sessionOps, SESSION_OP_PARAMS[op].map(name => args[name]));
+        if (op === "listSessions") return (result as SessionInfo[]).map(session => {
+          const scheduledPrompt = wakes.scheduled(session.id);
+          return scheduledPrompt ? { ...session, scheduledPrompt } : session;
+        });
         if (op === "addProject" || op === "updateProject" || op === "hideProject") invalidateWorkspaceRoots();
         if (["renameSessionFile", "deleteSession", "archiveSession", "restoreArchive"].includes(op) && !(isRecord(result) && result.ok === false)) sessionsChanged();
         return result;
@@ -440,12 +536,13 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   }
   function shutdown(code: number): Promise<void> {
     if (stopping) return stopping;
-    stopped = true; watcher.close(); clearTimeout(reloadTimer); clearInterval(sweepTimer); clearInterval(capacityTimer); uploadRetention.stop();
+    stopped = true; watcher.close(); clearTimeout(reloadTimer); clearInterval(sweepTimer); clearInterval(capacityTimer); clearTimeout(versionRetry); uploadRetention.stop();
+    clearTimeout(recoveryTimer); wakes.stop();
     // Freeze before exit handlers observe children stopping.
     resume.freeze();
     // The configuration first: its requests to a server are aborted at once, so no start waiting on them holds the stop.
     const configStopped = config.stop();
-    stopping = (async () => { await Promise.all([...links.values()].map(link => link.stop())); await Promise.all([...stops, ...[...services.values()].map(service => service.stop())]); await channels.stop(); await configStopped; await forwarder.stop(); resume.dispose(); finish(code); })();
+    stopping = (async () => { await Promise.all([...links.values()].map(link => link.stop())); await Promise.all([...maintenanceLinks.values()].map(link => link.stop())); await Promise.all([...stops, ...[...services.values()].map(service => service.stop())]); await (await hostSocket)?.close(); await channels.stop(); await configStopped; await forwarder.stop(); resume.dispose(); finish(code); })();
     return stopping;
   }
   // Links first: a recovered sharing session needs its link to start.
@@ -453,8 +550,18 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
   let interrupted: HostResumeEntry[] = [];
   try { interrupted = resume.takeRunning(); } catch (error) { log("could not recover interrupted sessions: " + reason(error)); }
   let recovering = false;
+  let recoveryTimer: NodeJS.Timeout | undefined;
   function recover(): Promise<void> | undefined {
     if (drained || stopped || recovering) return;
+    let operation: HostUpdateOperation | null = null;
+    try { operation = getHostUpdateOperation(); }
+    catch (error) { if (!updateStateWarningLogged) log("could not read host update status: " + reason(error)); updateStateWarningLogged = true; }
+    // Keep the claim until the worker finishes; recovery is not permission for concurrent user starts.
+    if (interrupted.length > 0 && hostUpdateBlocksNewWork(operation)) {
+      recoveryTimer ??= setTimeout(() => { recoveryTimer = undefined; recover(); }, 100);
+      recoveryTimer.unref?.();
+      return;
+    }
     recovering = true;
     operationsInFlight++;
     return channels.recover(interrupted).then(failed => resume.retireClaim(channels.running(), failed))
@@ -462,12 +569,43 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
       .finally(() => operationsInFlight--);
   }
   const startupRecovery = recover();
+  wakes.load();
   operationsInFlight++;
   const versionRead = getOmpVersion().then(version => { ompVersion = version; }).catch(error => log("could not read omp version: " + reason(error)))
     .finally(() => {
       operationsInFlight--;
       if (!stopped) for (const link of links.values()) link.start();
+      if (!stopped && ompVersion === null) void refreshOmpVersion();
     });
-  const started = Promise.all([startupSweep, startupRecovery, versionRead]).then(() => {});
+  // A null version in the hello marks this host "omp not installed" and its sessions refused. The runner's first fetch,
+  // or a first start Windows' antivirus holds past the probe, can outlast the startup read: read again until omp answers,
+  // then tell every server (a link made later says it in its hello). One read at a time.
+  let refreshing: Promise<void> | undefined;
+  function scheduleVersionRetry(): void {
+    clearTimeout(versionRetry);
+    versionRetry = setTimeout(() => void refreshOmpVersion(), versionRetryMs);
+    versionRetry.unref?.();
+    versionRetryMs = Math.min(versionRetryMs * 2, OMP_VERSION_RETRY_MAX_MS);
+  }
+  async function readVersionAgain(): Promise<void> {
+    await versionRead;
+    if (stopped || ompVersion !== null) return;
+    clearTimeout(versionRetry); // this read is the retry; a miss arms the next one
+    // A fetch that failed at start (offline) is tried again; one still running is joined.
+    await options.ensureRunner?.().catch(error => log("could not fetch the omp runner: " + reason(error)));
+    if (stopped || ompVersion !== null) return;
+    const version = await getOmpVersion(true).catch(error => { log("could not read omp version: " + reason(error)); return null; });
+    if (stopped || ompVersion !== null) return;
+    if (version === null) {
+      scheduleVersionRetry();
+      return;
+    }
+    ompVersion = version;
+    for (const link of links.values()) link.queue({ type: "omp_version", ompVersion: version }, "omp_version");
+  }
+  function refreshOmpVersion(): Promise<void> {
+    return refreshing ??= readVersionAgain().finally(() => { refreshing = undefined; });
+  }
+  const started = Promise.all([startupSweep, startupRecovery, versionRead, hostSocket]).then(() => {});
   return { stop: () => shutdown(0), done, control, started };
 }

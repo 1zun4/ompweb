@@ -166,10 +166,19 @@ function SubagentsPanel({ subagents, onSelectSubagent, defaultExpanded = false, 
     (subagent.source !== "history" && subagent.status === "started" ? running : completed).push(subagent);
   }
   const runningCount = running.length;
+  // Once nothing runs, the header counts finished subagents instead of
+  // showing 0/N (#352): "0/6" reads as if nothing finished. Only
+  // status === "completed" counts: the `completed` bucket above also holds
+  // failed/aborted runs, and "6/6 complete" must not claim those.
+  const completedCount = subagents.filter((subagent) => subagent.status === "completed").length;
+  const headerCount = runningCount === 0 ? completedCount : runningCount;
+  const headerSummary = runningCount === 0
+    ? t("chatWindow.subagentCompletedSummary", { completed: completedCount, total: subagents.length })
+    : t("chatWindow.subagentSummary", { running: runningCount, total: subagents.length });
 
   function renderChip(subagent: SubagentInfo) {
     const stateLabel = t(SUBAGENT_STATE_KEYS[subagent.status]);
-    const label = `${subagent.agent} · ${stateLabel} · ${subagent.task ?? subagent.description ?? ""}`.replace(/\s+$/, "");
+    const label = `${subagent.id} (${subagent.agent}) · ${stateLabel} · ${subagent.task ?? subagent.description ?? ""}`.replace(/\s+$/, "");
     const live = subagent.source !== "history";
     return (
       <button
@@ -203,7 +212,10 @@ function SubagentsPanel({ subagents, onSelectSubagent, defaultExpanded = false, 
       >
         <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, maxWidth: "100%" }}>
           <SubagentStatusBadge subagent={subagent} />
-          <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 10.5, color: "var(--accent)", flexShrink: 0 }}>
+          <span style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 10.5, color: "var(--accent)", minWidth: 0, maxWidth: 160, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {subagent.id}
+          </span>
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 10, color: "var(--text-dim)", flexShrink: 0 }}>
             {subagent.agent}
           </span>
           <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 220 }}>
@@ -252,10 +264,10 @@ function SubagentsPanel({ subagents, onSelectSubagent, defaultExpanded = false, 
         ) : null}
         <span
           className={`${liveStatus ? "" : "ml-auto "}inline-flex items-center gap-1.5`}
-          aria-label={t("chatWindow.subagentSummary", { running: runningCount, total: subagents.length })}
-          title={t("chatWindow.subagentSummary", { running: runningCount, total: subagents.length })}
+          aria-label={headerSummary}
+          title={headerSummary}
         >
-          <span>{runningCount}/{subagents.length}</span>
+          <span>{runningCount === 0 ? headerSummary : `${headerCount}/${subagents.length}`}</span>
         </span>
         <ChevronDown
           size={14}

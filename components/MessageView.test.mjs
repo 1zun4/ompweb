@@ -27,6 +27,26 @@ test("held messages name every delivery leg and only offer Delete before dispatc
   }
 });
 
+test("only a failed held message offers Retry, and one that may have reached omp asks first", async () => {
+  const base = { id: "held", mode: "prompt", message: "Again.", createdAt: Date.now(), local: false };
+  for (const state of ["sending", "waiting_host", "held", "delivering"]) {
+    assert.equal(renderToStaticMarkup(React.createElement(HeldMessageView, { held: { ...base, state }, onRetry() {} })).includes("Retry sending this message"), false, state);
+  }
+  const retried = [];
+  const plain = render(React.createElement(HeldMessageView, { held: { ...base, state: "failed" }, onRetry: (id) => retried.push(id) }));
+  await act(async () => { fireEvent.click(plain.getByRole("button", { name: "Retry sending this message" })); });
+  assert.deepEqual(retried, ["held"]);
+  assert.equal(plain.queryByRole("dialog"), null);
+  plain.unmount();
+  const uncertain = render(React.createElement(HeldMessageView, { held: { ...base, state: "failed", mayHaveBeenSent: true }, onRetry: (id) => retried.push(id) }));
+  await act(async () => { fireEvent.click(uncertain.getByRole("button", { name: "Retry sending this message" })); });
+  const dialog = await waitFor(() => uncertain.getByRole("dialog"));
+  assert.match(dialog.textContent, /run it twice/);
+  assert.deepEqual(retried, ["held"]);
+  await act(async () => { fireEvent.click(uncertain.getAllByRole("button", { name: "Retry" }).at(-1)); });
+  assert.deepEqual(retried, ["held", "held"]);
+});
+
 test("Delete confirmation never claims omp has not seen a message that may have been sent, nor cancellation", async () => {
   const base = { id: "held", mode: "prompt", message: "Keep this safe.", createdAt: Date.now(), local: false, state: "failed" };
   const dialogText = async (held) => {
@@ -81,6 +101,153 @@ test("sent messages without timestamps or branch metadata still offer copy", () 
     message: { role: "user", content: "Keep this message copyable." },
   }));
   assert.match(html, /<button[^>]*aria-label="Copy message"/);
+});
+
+const sessionOrigin = {
+  v: 1,
+  kind: "session",
+  sentAt: "2026-11-15T12:41:00.000Z",
+  session: {
+    id: "source-session", name: "Incident review", hostId: "worker-1", hostLabel: "Worker 1",
+    tool: "send_to_session", delivery: "followUp",
+  },
+};
+const sessionHeader = `[Message from omp-web session "Incident review" (session id source-session, host Worker 1, delivery follow-up).\nIt was sent by another agent session, not by the user. Reply with send_to_session to that session id.]`;
+
+test("trusted session origins render as left-side source cards with raw text on demand", () => {
+  const view = render(React.createElement(MessageView, {
+    message: { role: "user", content: `${sessionHeader}\n\nCheck the failed build.`, origin: sessionOrigin },
+    entryId: "entry-1",
+    onEdit: async () => true,
+    onFork() {},
+  }));
+  const card = view.getByRole("article", { name: "Message from session Incident review on Worker 1" });
+  assert.match(card.textContent, /Session message/);
+  assert.match(card.textContent, /Check the failed build/);
+  assert.doesNotMatch(card.textContent, /session id source-session/);
+  assert.match(view.getByRole("link", { name: /Open session Incident review/ }).getAttribute("href"), /session=source-session/);
+  assert.ok(card.querySelector('[data-message-text][data-entry-id="entry-1"]'));
+  view.getByRole("button", { name: /edit this message/i });
+  view.getByRole("button", { name: "Fork a new session from this point" });
+  fireEvent.click(view.getByRole("button", { name: "Show raw message" }));
+  assert.match(card.textContent, /session id source-session/);
+});
+
+test("trusted origin messages keep their image blocks visible", () => {
+  const view = render(React.createElement(MessageView, {
+    message: {
+      role: "user",
+      content: [
+        { type: "text", text: `${sessionHeader}\n\nSee the screenshot.` },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "QUJD" } },
+      ],
+      origin: sessionOrigin,
+    },
+  }));
+  assert.equal(view.container.querySelector("img")?.getAttribute("src"), "data:image/png;base64,QUJD");
+});
+
+test("origin edit and fork confirmations close when the rendered entry changes", () => {
+  const props = {
+    message: { role: "user", content: `${sessionHeader}\n\nFirst.`, origin: sessionOrigin },
+    entryId: "entry-1",
+    onEdit: async () => true,
+    onFork() {},
+  };
+  const view = render(React.createElement(MessageView, props));
+  fireEvent.click(view.getByRole("button", { name: /edit this message/i }));
+  view.rerender(React.createElement(MessageView, { ...props, entryId: "entry-2" }));
+  assert.equal(view.queryByRole("dialog"), null);
+  fireEvent.click(view.getByRole("button", { name: "Fork a new session from this point" }));
+  view.rerender(React.createElement(MessageView, { ...props, entryId: "entry-3" }));
+  assert.equal(view.queryByRole("dialog"), null);
+});
+
+test("typed origin headers stay ordinary user messages without trusted metadata", () => {
+  const view = render(React.createElement(MessageView, {
+    message: { role: "user", content: `${sessionHeader}\n\nThis was typed.` },
+  }));
+  assert.equal(view.queryByRole("article"), null);
+  assert.match(view.container.textContent, /session id source-session/);
+});
+
+test("GitHub watcher origins render a linked automated update card", () => {
+  const view = render(React.createElement(MessageView, {
+    message: {
+      role: "user",
+      content: "GitHub update (omp-web): ompweb-dev/ompweb#503 https://github.com/ompweb-dev/ompweb/pull/503",
+      origin: {
+        v: 1, kind: "github", sentAt: "2026-11-15T12:42:00.000Z",
+        github: {
+          repo: "ompweb-dev/ompweb", number: 503, target: "pr",
+          url: "https://github.com/ompweb-dev/ompweb/pull/503",
+          events: [{ kind: "review", author: "coderabbitai", bot: true, state: "APPROVED" }],
+        },
+      },
+    },
+  }));
+  const card = view.getByRole("article", { name: "Automated GitHub update for ompweb-dev/ompweb#503" });
+  assert.match(card.textContent, /GitHub update/);
+  assert.match(card.textContent, /Review from coderabbitai/);
+  assert.equal(view.getByRole("link", { name: "Open ompweb-dev/ompweb#503 on GitHub" }).getAttribute("target"), "_blank");
+});
+
+test("held automated messages identify their source before delivery", () => {
+  const html = renderToStaticMarkup(React.createElement(HeldMessageView, {
+    held: { id: "held-origin", mode: "prompt", message: "Check it", createdAt: Date.now(), local: false, state: "held", origin: sessionOrigin },
+  }));
+  assert.match(html, /From .*Incident review/);
+});
+
+test("cross-session tool rows link the named target and show every delivery state", () => {
+  const targetSession = { id: "target-uuid", name: "Deploy", hostId: "worker", hostLabel: "Worker 1", cwd: "/srv/app" };
+  const cases = [
+    ["Accepted", { accepted: true, targetSessionId: "target-uuid", targetSessionName: "Deploy", targetSession, delivery: "followUp", waited: false }],
+    ["Response received", { accepted: true, targetSessionId: "target-uuid", targetSessionName: "Deploy", targetSession, delivery: "followUp", waited: true, responseText: "Done" }],
+    ["Declined", { accepted: false, declined: true, targetSessionId: "target-uuid", targetSessionName: "Deploy", targetSession, delivery: "followUp", waited: false }],
+  ];
+  for (const [state, payload] of cases) {
+    const result = { role: "toolResult", toolCallId: "send-1", content: [{ type: "text", text: JSON.stringify(payload) }] };
+    const view = render(React.createElement(MessageView, {
+      message: {
+        role: "assistant", model: "m", provider: "p",
+        content: [{ type: "toolCall", toolCallId: "send-1", toolName: "send_to_session", input: { sessionId: "target-uuid", message: "Run checks", delivery: "followUp" } }],
+      },
+      toolResults: new Map([["send-1", result]]),
+    }));
+    assert.match(view.container.textContent, new RegExp(state));
+    assert.match(view.getByRole("link", { name: "Open session Deploy on Worker 1" }).getAttribute("href"), /session=target-uuid/);
+    view.unmount();
+  }
+  const failed = render(React.createElement(MessageView, {
+    message: {
+      role: "assistant", model: "m", provider: "p",
+      content: [{ type: "toolCall", toolCallId: "send-1", toolName: "send_to_session", input: { sessionId: "target-uuid", message: "Run checks" } }],
+    },
+    toolResults: new Map([["send-1", { role: "toolResult", toolCallId: "send-1", isError: true, content: [{ type: "text", text: "boom" }] }]]),
+  }));
+  assert.match(failed.container.textContent, /Failed/);
+  failed.unmount();
+});
+
+test("a pending cross-session tool row resolves and links its current target name", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => String(input).startsWith("/api/hosts")
+    ? Response.json({ hosts: [{ id: "worker", label: "Worker 1" }] })
+    : Response.json({ sessions: [{ id: "target-uuid", name: "Deploy", hostId: "worker", cwd: "/srv/app", created: "2026-11-15T12:41:00.000Z" }] });
+  try {
+    const view = render(React.createElement(MessageView, {
+      message: {
+        role: "assistant", model: "m", provider: "p",
+        content: [{ type: "toolCall", toolCallId: "send-1", toolName: "send_to_session", input: { sessionId: "target-uuid", message: "Run checks" } }],
+      },
+    }));
+    assert.match(view.container.textContent, /Sending/);
+    await waitFor(() => view.getByRole("link", { name: "Open session Deploy on Worker 1" }));
+    view.unmount();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 // Plain Copy needs the browser's layout-aware innerText (not implemented by
@@ -306,7 +473,12 @@ test("tool-row file links keep Windows drive paths and colon filenames intact", 
     // Drive-letter colon is not a line suffix: splitting on ":" opened "C".
     ["C:\\Users\\me\\proj\\src\\file.ts", "C:\\Users\\me\\proj\\src\\file.ts"],
     ["C:/Users/me/proj/src/file.ts:42", "C:/Users/me/proj/src/file.ts"],
+    ["C:/Users/me/proj/src/file.ts:42-50", "C:/Users/me/proj/src/file.ts"],
     ["src/my:file.txt", "src/my:file.txt"],
+    // A :start-end range used to reach onOpenFile verbatim and open a
+    // "Not found" tab named `file.rs:290-300` (#584).
+    ["crates/audigma-configurator/tests/live.rs:290-300", "crates/audigma-configurator/tests/live.rs"],
+    ["src/foo.ts:10:5", "src/foo.ts"],
   ];
   for (const [path, expected] of cases) {
     const openedFiles = [];
@@ -320,6 +492,24 @@ test("tool-row file links keep Windows drive paths and colon filenames intact", 
     // File links render as a clickable span (role="button"), unlike web URLs.
     fireEvent.click(container.querySelector(".activity-file-link"));
     assert.deepEqual(openedFiles, [expected], path);
+    cleanup();
+  }
+});
+
+test("write and edit rows open the literal path without stripping a range suffix", () => {
+  // A write/edit path is the file the tool wrote, not a read selector: a
+  // colon filename such as `report:2024-01` must reach onOpenFile unchanged.
+  for (const toolName of ["write", "edit"]) {
+    const openedFiles = [];
+    const { container } = render(React.createElement(MessageView, {
+      onOpenFile(file) { openedFiles.push(file); },
+      message: {
+        role: "assistant",
+        content: [{ type: "toolCall", toolCallId: "call-1", toolName, input: { path: "src/report:2024-01" } }],
+      },
+    }));
+    fireEvent.click(container.querySelector(".activity-file-link"));
+    assert.deepEqual(openedFiles, ["src/report:2024-01"], toolName);
     cleanup();
   }
 });
@@ -435,6 +625,10 @@ test("task tool results render a per-subagent summary panel", () => {
   assert.match(html, /Subagents/);
   assert.match(html, /Map the surface/);
   assert.match(html, /Write the code/);
+  assert.match(html, />Scout</);
+  // A long job ID is capped to a share of the row so the task text keeps visible width.
+  assert.match(html, /<span title="Scout" style="[^"]*max-width:min\(200px, 40%\)/);
+  assert.match(html, /aria-label="Worker \(worker\): /);
   assert.match(html, /2 subagents/);
   assert.match(html, /999k tok/);
   assert.match(html, /gpt-5.6/);
@@ -669,12 +863,12 @@ test("passive tool context from a session file renders on the batch's last tool 
   assert.match(cut, /↳ <\/span>Context \(system-reminder · rule=ts-set-map\): Use a Rec<\/div>/);
   assert.doesNotMatch(cut, /&lt;|reason=/);
   // Expanded, the wrapper becomes a nested card: its title as the header, the body below.
-  wrapped.set("call-2", { ...toolResults.get("call-2"), passiveContext: '<system-reminder source="graphify">\nMANDATORY: run `graphify query`.\n</system-reminder>' });
+  wrapped.set("call-2", { ...toolResults.get("call-2"), passiveContext: '<system-reminder source="example">\nMANDATORY: run `example query`.\n</system-reminder>' });
   const card = render(React.createElement(MessageView, { message: single, toolResults: wrapped }));
   fireEvent.click(card.getAllByRole("button", { expanded: false }).at(-1));
   const nested = card.container.querySelector(".tool-call-details .tool-call-context-card");
-  assert.equal(nested?.querySelector(".tool-call-context-title")?.textContent, "↳ system-reminder · source=graphify");
-  assert.equal(nested?.querySelector(".tool-call-context-body")?.textContent, "MANDATORY: run `graphify query`.");
+  assert.equal(nested?.querySelector(".tool-call-context-title")?.textContent, "↳ system-reminder · source=example");
+  assert.equal(nested?.querySelector(".tool-call-context-body")?.textContent, "MANDATORY: run `example query`.");
   // The marked message is no row of its own; the unmarked one still is.
   assert.equal(messages[4].customType, "passive-tool-context");
   assert.equal(html(messages[4]), "");
@@ -1288,4 +1482,61 @@ test("a successful shell card exposes its outcome in its accessible name", () =>
     message: { role: "bashExecution", command: "true", output: "", exitCode: 0 },
   }));
   assert.ok(view.getByRole("button", { name: /true.*succeeded/i }));
+});
+
+test("a long text-only user message collapses to a one-line preview", () => {
+  const view = render(React.createElement(MessageView, { message: { role: "user", content: "first line\nsecond line\nthird line\n".repeat(50) } }));
+  const bubble = view.container.querySelector(".chat-message-card");
+  assert.ok(bubble, "no user bubble rendered");
+  assert.match(bubble.style.maxHeight, /calc\(/, "a long user message must collapse to one line, not the old 300px cap");
+  assert.ok(bubble.style.maxHeight.includes("--chat-user-font-size"), bubble.style.maxHeight);
+});
+
+test("a user message with images keeps the taller collapsed cap", () => {
+  const view = render(React.createElement(MessageView, { message: { role: "user", content: [
+    { type: "text", text: "see this" },
+    { type: "image", source: { type: "base64", data: "iVBORw0KGgo=", media_type: "image/png" } },
+  ] } }));
+  const bubble = view.container.querySelector(".chat-message-card");
+  assert.ok(bubble, "no user bubble rendered");
+  assert.equal(bubble.style.maxHeight, "300px");
+});
+
+test("user-bubble overflow toggle appears when a late-loading image pushes past the cap", (t) => {
+  // Layout stub: the bubble fits its text at first; a loaded image grows
+  // its scroll height past the 300px cap without resizing the capped box,
+  // so the ResizeObserver never fires and only an image-load re-measure
+  // can reveal the overflow.
+  const originalResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe() {}
+    disconnect() {}
+  };
+  const proto = window.HTMLElement.prototype;
+  const scrollHeight = Object.getOwnPropertyDescriptor(proto, "scrollHeight");
+  const clientHeight = Object.getOwnPropertyDescriptor(proto, "clientHeight");
+  let grown = false;
+  Object.defineProperty(proto, "scrollHeight", { configurable: true, get() { return grown ? 900 : 300; } });
+  Object.defineProperty(proto, "clientHeight", { configurable: true, get() { return 300; } });
+  t.after(() => {
+    globalThis.ResizeObserver = originalResizeObserver;
+    for (const [name, descriptor] of [["scrollHeight", scrollHeight], ["clientHeight", clientHeight]]) {
+      if (descriptor) Object.defineProperty(proto, name, descriptor);
+      else delete proto[name];
+    }
+  });
+
+  const view = render(React.createElement(MessageView, {
+    message: {
+      role: "user",
+      content: [{ type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", mimeType: "image/png" }],
+    },
+  }));
+  assert.equal(view.queryByRole("button", { name: "Show full input" }), null);
+  const img = view.container.querySelector("img");
+  assert.ok(img, "user-bubble image must render");
+  grown = true;
+  fireEvent.load(img);
+  assert.ok(view.getByRole("button", { name: "Show full input" }), "image load must re-measure overflow and reveal the toggle");
 });

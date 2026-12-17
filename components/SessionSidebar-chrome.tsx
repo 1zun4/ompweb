@@ -108,6 +108,7 @@ function SidebarPortalMenu({
   placement = "below",
   align = "end",
   minWidth = 136,
+  point,
   style,
   children,
 }: {
@@ -118,6 +119,7 @@ function SidebarPortalMenu({
   /** "end" right-aligns to the anchor, "start" left-aligns to it. */
   align?: "start" | "end";
   minWidth?: number;
+  point?: { x: number; y: number } | null;
   style?: CSSProperties;
   children: ReactNode;
 }) {
@@ -164,11 +166,14 @@ function SidebarPortalMenu({
       }
     }
     if (top < MENU_VIEWPORT_PAD) top = MENU_VIEWPORT_PAD;
-    const left = align === "start"
-      ? Math.max(MENU_VIEWPORT_PAD, Math.min(ru.left, vw - width - MENU_VIEWPORT_PAD))
-      : Math.max(MENU_VIEWPORT_PAD, Math.min(ru.right - width, vw - width - MENU_VIEWPORT_PAD));
+    const left = point
+      ? Math.max(MENU_VIEWPORT_PAD, Math.min(point.x / scale, vw - width - MENU_VIEWPORT_PAD))
+      : align === "start"
+        ? Math.max(MENU_VIEWPORT_PAD, Math.min(ru.left, vw - width - MENU_VIEWPORT_PAD))
+        : Math.max(MENU_VIEWPORT_PAD, Math.min(ru.right - width, vw - width - MENU_VIEWPORT_PAD));
+    if (point) top = Math.max(MENU_VIEWPORT_PAD, Math.min(point.y / scale, vh - height - MENU_VIEWPORT_PAD));
     setPos({ top, left });
-  }, [placement, align]);
+  }, [placement, align, point]);
 
   // Measure on open: the portal is mounted during commit, so the menu's own
   // size is available synchronously in the layout effect.
@@ -205,6 +210,17 @@ function SidebarPortalMenu({
       onClose();
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing
+        && e.key.length === 1 && menuRef.current?.contains(e.target as Node)) {
+        const button = Array.from(menuRef.current.querySelectorAll<HTMLButtonElement>("button[data-menu-shortcut]:not([disabled])"))
+          .find((item) => item.dataset.menuShortcut === e.key.toLowerCase());
+        if (button) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) button.click();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         e.stopPropagation();
         e.preventDefault();
@@ -435,12 +451,13 @@ function ExitedSessionIndicator({ title, size = 14 }: { title: string; size?: nu
     </span>
   );
 }
-function RecentlyCompletedIndicator({ size = 12 }: { size?: number }) {
+/** A session that finished in the background and has not been opened since. */
+function CompletedUnreadIndicator({ size = 12 }: { size?: number }) {
   const { t } = useI18n();
   return (
     <span
-      title={t("sessionSidebar.recentlyCompleted")}
-      aria-label={t("sessionSidebar.recentlyCompleted")}
+      title={t("sessionSidebar.completedUnread")}
+      aria-label={t("sessionSidebar.completedUnread")}
       style={{
         width: size,
         height: size,
@@ -455,46 +472,14 @@ function RecentlyCompletedIndicator({ size = 12 }: { size?: number }) {
     </span>
   );
 }
-
-
-function UnreadSessionIndicator({ size = 14 }: { size?: number }) {
-  const { t } = useI18n();
-  const reducedMotion = usePrefersReducedMotion();
-  return (
-    <span
-      title={t("sessionSidebar.newActivity")}
-      aria-label={t("sessionSidebar.newSessionActivity")}
-      style={{
-        width: size,
-        height: size,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-        color: "var(--accent)",
-      }}
-    >
-      <svg width={size} height={size} viewBox="0 0 14 14" fill="none" aria-hidden="true" style={{ display: "block" }}>
-        <circle cx="7" cy="7" r="2.5" fill="currentColor" />
-        {!reducedMotion && (
-          <circle cx="7" cy="7" r="3" stroke="currentColor" strokeWidth="1.4" opacity="0.32">
-            <animate attributeName="r" values="3;6;3" dur="1.6s" repeatCount="indefinite" />
-            <animate attributeName="opacity" values="0.32;0;0.32" dur="1.6s" repeatCount="indefinite" />
-          </circle>
-        )}
-      </svg>
-    </span>
-  );
-}
 export {
   OmpWebTitle,
   PathLabel,
   ExitedSessionIndicator,
   RunningSessionIndicator,
-  RecentlyCompletedIndicator,
+  CompletedUnreadIndicator,
   SIDEBAR_BUTTON_TRANSITION,
   SidebarIconButton,
   SidebarPortalMenu,
-  UnreadSessionIndicator,
   useScramble,
 };

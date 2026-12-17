@@ -14,7 +14,6 @@ export type NativeSettings = {
   personality?: "default" | "friendly" | "pragmatic" | "none";
   advisor?: { enabled?: boolean; subagents?: boolean; syncBacklog?: "off" | "1" | "3" | "5"; immuneTurns?: number };
   tools?: { approvalMode?: "always-ask" | "write" | "yolo"; approval?: { bash?: "allow" | "prompt" | "deny"; extension?: "allow" | "prompt" } };
-  skills?: { showStartupDiagnostics?: boolean };
   enabledModels?: string[];
   disabledProviders?: string[];
   modelProviderOrder?: string[];
@@ -25,6 +24,7 @@ export type NativeSettings = {
     modelFallback?: boolean;
     fallbackRevertPolicy?: "cooldown-expiry" | "never";
     fallbackChains?: Record<string, string[]>;
+    continueAfterUsageReset?: boolean;
   };
   compaction?: { enabled?: boolean; midTurnEnabled?: boolean; methodOrder?: CompactionMethod[]; autoContinue?: boolean; keepRecentTokens?: number };
   memory?: { backend?: "off" | "local" | "mnemopi" | "hindsight" };
@@ -91,7 +91,6 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
   const autoThinkingSource = providers.autoThinkingSource;
   const tools = isRecord(data.tools) ? data.tools : {};
   const approval = isRecord(tools.approval) ? tools.approval : {};
-  const skills = isRecord(data.skills) ? data.skills : {};
   const retry = isRecord(data.retry) ? data.retry : {};
   const fallbackChains = isRecord(retry.fallbackChains)
     ? Object.fromEntries(Object.entries(retry.fallbackChains).filter((entry): entry is [string, string[]] => typeof entry[0] === "string" && stringArray(entry[1]) !== undefined))
@@ -136,9 +135,6 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
           ...(approval.extension === "allow" || approval.extension === "prompt" ? { extension: approval.extension } : {}),
         } } : {}),
       } } : {}),
-      ...(typeof skills.showStartupDiagnostics === "boolean" ? {
-        skills: { showStartupDiagnostics: skills.showStartupDiagnostics },
-      } : {}),
       ...(stringArray(data.enabledModels) ? { enabledModels: stringArray(data.enabledModels) } : {}),
       ...(stringArray(data.disabledProviders) ? { disabledProviders: stringArray(data.disabledProviders) } : {}),
       ...(stringArray(data.modelProviderOrder) ? { modelProviderOrder: stringArray(data.modelProviderOrder) } : {}),
@@ -149,6 +145,7 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
         ...(typeof retry.modelFallback === "boolean" ? { modelFallback: retry.modelFallback } : {}),
         ...(FALLBACK_REVERT_POLICIES.has(retry.fallbackRevertPolicy as string) ? { fallbackRevertPolicy: retry.fallbackRevertPolicy as "cooldown-expiry" | "never" } : {}),
         ...(Object.keys(fallbackChains).length ? { fallbackChains } : {}),
+        ...(typeof retry.continueAfterUsageReset === "boolean" ? { continueAfterUsageReset: retry.continueAfterUsageReset } : {}),
       } } : {}),
       ...(Object.keys(compaction).length || methodOrder ? { compaction: {
         ...(typeof compaction.enabled === "boolean" ? { enabled: compaction.enabled } : {}),
@@ -179,6 +176,60 @@ export function readNativeSettings(): { path: string; settings: NativeSettings }
   };
 }
 
+/**
+ * The only keys writeNativeSettings may write, per section — mirroring the
+ * read allowlist in readNativeSettings. Validation below type-checks known
+ * keys but used to loop every key of these sections straight into the
+ * document, so an unvalidated key (e.g. `mcp.evilKey`) persisted into omp's
+ * config.yml. Unknown keys are rejected, never silently written.
+ */
+const SECTION_KEYS: Record<string, readonly string[]> = {
+  advisor: ["enabled", "subagents", "syncBacklog", "immuneTurns"],
+  retry: ["enabled", "maxRetries", "modelFallback", "fallbackRevertPolicy", "fallbackChains", "continueAfterUsageReset"],
+  compaction: ["enabled", "midTurnEnabled", "methodOrder", "autoContinue", "keepRecentTokens"],
+  memory: ["backend"],
+  autolearn: ["enabled", "autoContinue", "minToolCalls"],
+  mnemopi: ["scoping", "autoRecall", "autoRetain", "noEmbeddings"],
+  mcp: ["enableProjectConfig", "renderMarkdownResults", "notifications", "notificationDebounceMs"],
+};
+
+function assertSectionKeys(section: string, value: unknown): void {
+  if (value === undefined) return;
+  const allowed = new Set(SECTION_KEYS[section]);
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    if (!allowed.has(key)) throw new Error(`Unsupported ${section} setting: ${key}`);
+  }
+}
+
+/** Copy of `settings` containing only keys writeNativeSettings may persist. */
+function filteredSettings(settings: NativeSettings): NativeSettings {
+  const out: NativeSettings = {};
+  for (const key of ["defaultThinkingLevel", "hideThinkingBlock", "externalThinking", "textVerbosity", "personality", "enabledModels", "disabledProviders", "modelProviderOrder"] as const) {
+    if (settings[key] !== undefined) (out as Record<string, unknown>)[key] = settings[key];
+  }
+  if (settings.providers?.autoThinkingSource !== undefined) {
+    out.providers = { autoThinkingSource: settings.providers.autoThinkingSource };
+  }
+  for (const section of Object.keys(SECTION_KEYS)) {
+    const value = (settings as Record<string, unknown>)[section];
+    if (!isRecord(value)) continue;
+    const allowed = new Set(SECTION_KEYS[section]);
+    const kept = Object.fromEntries(Object.entries(value).filter(([key]) => allowed.has(key)));
+    if (Object.keys(kept).length > 0) (out as Record<string, unknown>)[section] = kept;
+  }
+  if (settings.tools) {
+    const approval = settings.tools.approval;
+    out.tools = {
+      ...(settings.tools.approvalMode !== undefined ? { approvalMode: settings.tools.approvalMode } : {}),
+      ...(approval && (approval.bash !== undefined || approval.extension !== undefined) ? { approval: {
+        ...(approval.bash !== undefined ? { bash: approval.bash } : {}),
+        ...(approval.extension !== undefined ? { extension: approval.extension } : {}),
+      } } : {}),
+    };
+  }
+  return out;
+}
+
 /** Validates and applies a reviewed subset of OMP's global config schema. */
 export function writeNativeSettings(settings: NativeSettings): void {
   if (!isRecord(settings)) throw new Error("Settings must be an object");
@@ -190,24 +241,20 @@ export function writeNativeSettings(settings: NativeSettings): void {
   assertOptionalRecord(settings.advisor, "advisor");
   assertOptionalRecord(settings.tools, "tools");
   assertOptionalRecord(settings.tools?.approval, "tools.approval");
-  assertOptionalRecord(settings.skills, "skills");
   assertOptionalRecord(settings.retry, "retry");
   assertOptionalRecord(settings.compaction, "compaction");
   assertOptionalRecord(settings.memory, "memory");
   assertOptionalRecord(settings.autolearn, "autolearn");
   assertOptionalRecord(settings.mnemopi, "mnemopi");
   assertOptionalRecord(settings.mcp, "mcp");
-  if (settings.skills && Object.keys(settings.skills).some((key) => key !== "showStartupDiagnostics")) {
-    throw new Error("Unsupported skills setting");
-  }
   for (const [name, value] of Object.entries({
     hideThinkingBlock: settings.hideThinkingBlock,
     externalThinking: settings.externalThinking,
     "advisor.enabled": settings.advisor?.enabled,
     "advisor.subagents": settings.advisor?.subagents,
     "retry.enabled": settings.retry?.enabled,
-    "skills.showStartupDiagnostics": settings.skills?.showStartupDiagnostics,
     "retry.modelFallback": settings.retry?.modelFallback,
+    "retry.continueAfterUsageReset": settings.retry?.continueAfterUsageReset,
     "compaction.enabled": settings.compaction?.enabled,
     "compaction.midTurnEnabled": settings.compaction?.midTurnEnabled,
     "compaction.autoContinue": settings.compaction?.autoContinue,
@@ -244,12 +291,17 @@ export function writeNativeSettings(settings: NativeSettings): void {
   for (const [key, values] of Object.entries({ enabledModels: settings.enabledModels, disabledProviders: settings.disabledProviders, modelProviderOrder: settings.modelProviderOrder })) {
     if (values !== undefined && (!Array.isArray(values) || values.some((value) => typeof value !== "string" || !value.trim()))) throw new Error(`${key} must contain non-empty strings`);
   }
+  for (const section of Object.keys(SECTION_KEYS)) {
+    assertSectionKeys(section, (settings as Record<string, unknown>)[section]);
+  }
 
   const { path, doc } = readDocument();
   mkdirSync(dirname(path), { recursive: true });
   if (doc.contents === null) {
     const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
-    writeFileSync(temp, stringify(settings), "utf8");
+    // An empty document used to stringify the caller's object verbatim,
+    // persisting every unknown key with it; write only the allowlisted copy.
+    writeFileSync(temp, stringify(filteredSettings(settings)), "utf8");
     renameSync(temp, path);
     return;
   }
@@ -264,9 +316,6 @@ export function writeNativeSettings(settings: NativeSettings): void {
   if (settings.tools?.approvalMode !== undefined) doc.setIn(["tools", "approvalMode"], settings.tools.approvalMode);
   if (settings.tools?.approval?.bash !== undefined) doc.setIn(["tools", "approval", "bash"], settings.tools.approval.bash);
   if (settings.tools?.approval?.extension !== undefined) doc.setIn(["tools", "approval", "extension"], settings.tools.approval.extension);
-  if (settings.skills?.showStartupDiagnostics !== undefined) {
-    doc.setIn(["skills", "showStartupDiagnostics"], settings.skills.showStartupDiagnostics);
-  }
   if (settings.enabledModels !== undefined) doc.set("enabledModels", settings.enabledModels);
   if (settings.disabledProviders !== undefined) doc.set("disabledProviders", settings.disabledProviders);
   if (settings.modelProviderOrder !== undefined) doc.set("modelProviderOrder", settings.modelProviderOrder);
