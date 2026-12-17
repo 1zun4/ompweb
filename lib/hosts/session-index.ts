@@ -205,8 +205,12 @@ export async function listProjectsAllHosts(): Promise<ManagedProject[]> {
   const perHost = await Promise.all(hostIds().map(async (id) => {
     const lists = hostLists(id);
     const generation = lists.generation;
-    await Promise.all([hostSessions(id), refreshProjectRegistry(id, lists)]);
-    // A forced refresh can replace the list without invalidating it while the registry is pending.
+    const discovery = hostSessions(id);
+    await refreshProjectRegistry(id, lists);
+    // An invalidation during the registry read can leave the old RPC blocked
+    // even after its replacement has populated the cache.
+    if (generation === lists.generation) await discovery;
+    // A forced refresh can replace the list without changing its generation.
     const sessions = generation === lists.generation ? lists.sessions : await hostSessions(id);
     const discovered = sessions.map((session) => session.projectRoot ?? session.cwd).filter(Boolean);
     // Only this machine's paths resolve here; another host's are never resolved on this machine.
