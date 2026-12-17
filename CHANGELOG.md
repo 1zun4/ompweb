@@ -18,6 +18,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ### Fixed
 
+- **Force update of a 0.7.x host no longer joins its own recovery channel.** The legacy recovery's omp was listed by the daemon like any session, so this server adopted it: its `get_state` (command id 1, like the bootstrap's) was answered with an id-1 reply that the recovery reader took for the bootstrap's result, which closed the channel seconds in and lost the real exit code. A failed bootstrap then showed only as "no receipt within 30 minutes". The recovery channel (matched by its operation id) is now left alone, so the bootstrap's own result is read.
 - **Forking the newest reply keeps the reply.** The fork action on the latest assistant message now clones the whole session, like the CLI's `/fork`, instead of rewinding to that turn's prompt and discarding the reply. Forking an older message still branches from that point, and forking a prompt still puts it back in the composer to edit and resend (#365).
 - **New sessions use the default model you just saved.** Saving OMP model roles now restarts the utility process that reports the default model, so a new session preselects the saved default right away instead of keeping the previous one until that process idled out (#602).
 - **Messages from other sessions reach a running session right away.** `send_to_session` steers the target's running turn instead of failing or waiting behind it until the turn ends; an idle target starts a new turn with the message.
