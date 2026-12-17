@@ -315,15 +315,15 @@ that upload's file.
   ops; 9: `open.launch.shareCredentials`; 10: `open.launch.configVersion`,
   `config_state`, the `clusterConfig` op; 11: channel lines are the omp
   runner's `{t}` frames, not omp RPC frames). Main links daemons from
-  `MIN_LINK_PROTOCOL_VERSION` (11) up to its own `LINK_PROTOCOL_VERSION` (11);
-  its `welcome` carries the version the link speaks (see "Protocol versions and
-  compatibility"). A hello whose `v` is outside that range (checked on the raw
-  JSON before decoding) gets close 4426 with reason `{"serverVersion":11}`; the
-  daemon exits 1, telling which side to
-  update ("update ompweb on this host", or "this host's ompweb is newer than
-  the server's: update ompweb on the server" when `serverVersion` is below its
-  own); Settings → Hosts shows "needs upgrade (host vN, server vM)" unless the
-  host has a healthy socket.
+  `MIN_LINK_PROTOCOL_VERSION` (12) up to its own `LINK_PROTOCOL_VERSION` (12).
+  A v10 or v11 daemon is welcomed with its own version by an upgrade-only shim,
+  outside that application range. The shim only sends `checkUpdates` and
+  `updateSoftware`; it acknowledges and discards application activity, never
+  adopts or kills sessions, and never starts cluster configuration synchronization.
+  All other incompatible versions get close 4426 with `{"serverVersion":12}`.
+  New daemons retain their separate maintenance API connection while an
+  application mismatch is retried. Old daemons may exit on rejection; an
+  already-exited daemon needs starting once.
 - **Identity.** The host is the record whose `tokenHash` matches. Nothing the
   daemon sends selects or changes its identity.
 - **One link per host.** A hello on a new socket with the same token closes the
@@ -404,21 +404,28 @@ the `spawn` op are gone).
     message being understood unless the version (or, later, a capability) says
     so. Tolerance starts with v3: a daemon older than that is strict (an
     unknown type or op makes it refuse the line).
-- **Older versions stay supported** from the next version on, until supporting
-  one becomes too much of a maintenance burden; dropping one is an explicit
-  decision (raising `MIN_LINK_PROTOCOL_VERSION`, which is 11 today). In
-  practice main keeps at least version N-1. For an older daemon main decodes
-  its hello into today's shape and sends only messages that version
-  understands (to a v4 daemon: no `part`, every line whole, and no unacked
-  window, since it acks only inside its next uplink frame).
-  A daemon on a dropped version gets 426
-  (a POST) or close 4426 (a hello frame). Dropping versions ends with the
-  decision below.
-- **Upgrade order: web app first, then hosts.** Main supports older daemons; a
-  daemon is not required to support a newer main, and one newer than main gets
-  close 4426.
-  `hostVersion` (Settings → Hosts) is the version a linked daemon speaks,
-  so Settings can later show "update available" for one behind the server.
+- **Application compatibility is separate from maintenance compatibility.**
+  Dropping an application version raises `MIN_LINK_PROTOCOL_VERSION` without
+  dropping maintenance API v1. The current application range is 12–12.
+  Legacy v10/v11 are admitted by the update shim, not the session runtime.
+- **Upgrade order is a coordinated plan, not a server-only cutover.** The GUI
+  verifies the candidate server's minimum and maximum application protocols,
+  inventories every registered host and identifies required migrations. An
+  incompatible host without a verified update/recovery path blocks the server
+  cutover. Compatible independent hosts keep their sessions. A shared local
+  installation is replaced by one worker that owns both process transitions.
+- **Force is explicit, scoped approval.** The confirmation names the plan and
+  separately authorizes session termination. Modern maintenance updates may waive
+  activity only; release integrity, install ownership, process identity, update
+  disablement, local maintenance drains and supervisor permissions remain enforced.
+- **Legacy recovery is an execution adapter, not an application adapter.** A
+  confirmed recovery may open one operation-bound legacy channel and send only
+  fixed bootstrap commands through the historical RPC/runner `bash` envelopes.
+  Ordinary sessions, workspace operations and application forwarding remain
+  rejected. The helper is pinned to the new server's exact published build,
+  verifies release digests and preflight, escapes the old process tree/supervisor,
+  and persists an operation receipt. Windows uses native PowerShell/.NET; shell
+  output never proves completion. A broken legacy runner fails visibly.
 - **v4 (the WebSocket link) dropped v3** before any release; from the next
   version on, main keeps N-1. A v3 daemon POSTs its hello to
   `/api/hosts/link`; main answers that POST 426 with both versions (and never
@@ -443,16 +450,29 @@ the `spawn` op are gone).
   a channel; both sides refuse one with 426 / close 4426 instead of hanging.
   Prerelease builds already shipped v10 with omp RPC frames, so the runner could
   not reuse 10.
-- **Decided: backward compatibility becomes enforced once the WebSocket
-  experiments end.** Until then (the browser transport experiment and the
-  host-link measurements), versions may still be dropped as above. Call N the
-  first link protocol version released after them. From N on the guarantees
-  are enforced, so the web app can always update an old host from Settings →
-  Hosts: the handshake (`hello`/`welcome` and the version close codes), the
-  version report, and an update op form a fixed core that every later web app
-  keeps working with every daemon on N or newer. `MIN_LINK_PROTOCOL_VERSION`
-  never goes above N. This replaces the update-only mode that was planned
-  for dropped versions.
+- **Maintenance API v1 is a separate, stable contract.** New daemons discover
+  `/api/hosts/maintenance` with the same bearer token, then open a separate
+  WebSocket. Its `hello`/`welcome` negotiate `apiVersion: 1` independently of the
+  advisory `protocolVersion`. Its codec and transport do not import the
+  application protocol. A protocol mismatch cannot terminate this connection.
+  Requests have bounded IDs and explicit replies. A lost update response is
+  reconciled with its durable operation ID; ordinary requests are never silently
+  replayed. Explicit force may interrupt activity, but not bypass the daemon's
+  integrity and process-ownership checks. A candidate awaiting a server cutover
+  acknowledges through an operation-bound preflight nonce and expected process
+  identity, not a bare maintenance connection.
+  - `status`: software/API/protocol versions, capabilities, workspace-operation
+    availability, session-process inventory and activity, drained/busy state and
+    the durable update operation.
+  - `listSessions`: session metadata, including `processRunning` and `active`;
+    no transcript or application frame decoding.
+  - `checkUpdates` and `updateSoftware`: the native updater and its safeguards.
+  - The web-authenticated `GET /api/hosts/[id]/maintenance` exposes status;
+    `?sessions=1` exposes inventory. Existing host update routes prefer API v1
+    when available, otherwise use the legacy shim.
+  - Revoke and shutdown close both connections. API v1 remains supported across
+    future application-protocol changes; incompatible maintenance changes need
+    a separately negotiated API version.
 
 ## Host ops (this sub-project)
 
@@ -483,6 +503,7 @@ parts of those routes stay on main.
 | `spawn {ch, cwd, sessionFile, toolNames, advisor}` | `startRpcSession` spawn |
 | `sessionFileExists {path}` / `invalidateSessionLists {path}` | `AgentSessionWrapper` |
 | `uploadStart {id, name, size, type, attempt}` / `uploadAbort {id}` / `uploadAttach {id, sessionFile, sessionId}` | new in v6: composer uploads (`docs/specs/2026-11-02-file-uploads-design.md`, U3, U5) |
+| `listUsageTranscripts {refresh}` / `readUsageRecords {requests}` | Usage from linked hosts (`lib/hosts/usage-sync.ts`): compatible addition (the link version is unchanged; older daemons answer 501 `unknown_op`, and Usage lists that host as needing an update). The first lists stamps (`path`, `mtimeMs`, `size`) of each session's transcript and artifact transcripts with the host's `parserVersion`; `refresh` drops the host's cached parses and prices. The second parses only paths the host lists itself, priced with the host's `models.yml`, and answers `{files, missing}` with at most 8 MiB of serialized records; a path in neither did not fit this page and main asks again. A transcript with more records than one page holds ends its page with `more` and continues when its request comes back with `skip` (the records received so far); main holds the slices and stores the transcript whole, or fails the pull if its stamp changed in between. Main stores each page as it arrives and drops rows only once the whole pull was read: those of transcripts a read reported `missing` and of those the index left out. So neither op guesses: only a sessions root or a session's artifacts directory with nothing at its path counts as empty, and any other directory or transcript that cannot be read to its end answers 500 `usage_unreadable`. Records are bounded on both sides (`USAGE_RECORD_LIMITS`): the parser skips a line whose numbers no request can have, and main refuses such a record |
 | `setUploadRetention {days}` | compatible addition (the link version is unchanged; older daemons answer 501 `unknown_op`, which main ignores): days to keep sent uploads, `null` = for ever; sent on every hello and when the web setting changes (`docs/specs/2026-11-02-file-uploads-design.md`, U6) |
 
 Op timeout: 30 s of silence (each result byte frame that arrives restarts it), then 504 naming the host; `uploadAttach` gets 10 minutes (a 2 GiB copy across file systems).

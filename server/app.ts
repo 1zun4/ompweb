@@ -2,12 +2,15 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { browserLink, type BrowserLinkData } from "@/lib/browser-link";
+import { isLoopbackHost } from "@/lib/hosts/host-login";
 import { hostLinkSocket, type LinkSocketData } from "@/lib/hosts/hub";
+import { maintenanceSocket, type MaintenanceSocketData } from "@/lib/hosts/maintenance-hub";
 import { proxy } from "@/proxy";
 import { ensureOmpRunner } from "@/lib/omp/runner-fetch";
 import { register } from "../instrumentation.node";
 import { finalizeResponse, INDEX_CACHE, renderIndex, serveFile, stylesheetFirst } from "./http";
 import { dispatch, ROUTE_MODULES, routePattern, type ServerSocketData } from "./routes";
+import { acknowledgeSelfUpdateBoot, resumeCoordinatedSelfUpdate } from "../lib/self-update";
 
 export function parseListenArgs(argv: string[], defaultPort: number): { port: number; hostname: string } {
   const { values } = parseArgs({
@@ -25,6 +28,9 @@ type ServerSocket = Bun.ServerWebSocket<ServerSocketData>;
 /** Browser links and host links share Bun's one `websocket` handler; `ws.data` tells them apart. */
 function isBrowserSocket(ws: ServerSocket): ws is Bun.ServerWebSocket<BrowserLinkData> {
   return "kind" in ws.data && ws.data.kind === "browser";
+}
+function isMaintenanceSocket(ws: ServerSocket): ws is Bun.ServerWebSocket<MaintenanceSocketData> {
+  return "kind" in ws.data && ws.data.kind === "maintenance";
 }
 // Not a browser link: a host link (the only other upgrade).
 const asLink = (ws: ServerSocket) => ws as Bun.ServerWebSocket<LinkSocketData>;
@@ -51,7 +57,7 @@ function decodable(pathname: string): boolean {
 async function handle(
   request: Request,
   server: Bun.Server<ServerSocketData>,
-  respond: (context: { gate: "public" | "authenticated"; disableIdleTimeout: () => void }) => Response | undefined | Promise<Response | undefined>,
+  respond: (context: { gate: "public" | "authenticated"; disableIdleTimeout: () => void; localPeer: boolean }) => Response | undefined | Promise<Response | undefined>,
 ): Promise<Response | undefined> {
   let pathname: string;
   try {
@@ -62,6 +68,10 @@ async function handle(
   }
   const gate = proxy(request);
   if (gate instanceof Response) return finalizeResponse(request, gate);
+  // Locality for routes that act on this desktop: the accepted socket, never request.url's host, which the
+  // client writes through its Host header.
+  const address = server.requestIP(request)?.address;
+  const localPeer = address !== undefined && isLoopbackHost(address);
   if (!decodable(pathname)) return finalizeResponse(request, text("Bad Request", 400));
   const lifted = gate === "authenticated" && pathname.startsWith("/api/");
   if (lifted) server.timeout(request, 0);
@@ -71,6 +81,7 @@ async function handle(
   try {
     response = await respond({
       gate,
+      localPeer,
       disableIdleTimeout: () => {
         keepOpen = true;
         server.timeout(request, 0);
@@ -128,7 +139,7 @@ export function startServer(options: { port: number; hostname: string; dev: bool
   for (const [key, mod] of Object.entries(ROUTE_MODULES)) {
     const { pattern, rest } = routePattern(key);
     const matcher = new URLPattern({ pathname: pattern });
-    routes[pattern] = (request, server) => handle(request, server, ({ disableIdleTimeout }) => {
+    routes[pattern] = (request, server) => handle(request, server, ({ disableIdleTimeout, localPeer }) => {
       // Bun's router matched the raw path, but the gate and the handler read request.url, where `..` and `%2e%2e`
       // are resolved. Answer only when that path is still this route, so no gated route runs under an ungated path.
       const { pathname } = new URL(request.url);
@@ -139,7 +150,7 @@ export function startServer(options: { port: number; hostname: string; dev: bool
         if (name !== "0" && value !== undefined) params[name] = decodeURIComponent(value);
       }
       if (rest) params[rest.name] = pathname.split("/").slice(rest.index).filter(Boolean).map(decodeURIComponent);
-      return dispatch(mod, request, params, disableIdleTimeout, (data) => server.upgrade(request, { data }));
+      return dispatch(mod, request, params, disableIdleTimeout, (data) => server.upgrade(request, { data }), localPeer);
     });
   }
   if (html) routes[DEV_INDEX] = html;
@@ -157,10 +168,22 @@ export function startServer(options: { port: number; hostname: string; dev: bool
       ...hostLinkSocket,
       open: (ws: ServerSocket) => {
         if (isBrowserSocket(ws)) browserLink.open(ws);
+        else if (isMaintenanceSocket(ws)) maintenanceSocket.open(ws);
       },
-      message: (ws: ServerSocket, data: string | Uint8Array) => (isBrowserSocket(ws) ? browserLink.message(ws, data) : hostLinkSocket.message(asLink(ws), data)),
-      drain: (ws: ServerSocket) => (isBrowserSocket(ws) ? browserLink.drain(ws) : hostLinkSocket.drain(asLink(ws))),
-      close: (ws: ServerSocket, code: number) => (isBrowserSocket(ws) ? browserLink.close(ws, code) : hostLinkSocket.close(asLink(ws))),
+      message: (ws: ServerSocket, data: string | Uint8Array) => {
+        if (isBrowserSocket(ws)) browserLink.message(ws, data);
+        else if (isMaintenanceSocket(ws)) maintenanceSocket.message(ws, data);
+        else hostLinkSocket.message(asLink(ws), data);
+      },
+      drain: (ws: ServerSocket) => {
+        if (isBrowserSocket(ws)) browserLink.drain(ws);
+        else if (!isMaintenanceSocket(ws)) hostLinkSocket.drain(asLink(ws));
+      },
+      close: (ws: ServerSocket, code: number) => {
+        if (isBrowserSocket(ws)) browserLink.close(ws, code);
+        else if (isMaintenanceSocket(ws)) maintenanceSocket.close(ws);
+        else hostLinkSocket.close(asLink(ws));
+      },
     },
     fetch: async (request, server) => {
       const response = await handle(request, server, async ({ gate }) => {
@@ -215,6 +238,8 @@ export async function startProduction(listen: { port: number; hostname: string }
   // so `npm start` (server/main.ts) links the daemon like the launcher and the binary do.
   Object.assign(process.env, { OMP_WEB_PORT: String(server.port), OMP_WEB_HOSTNAME: listen.hostname });
   await register();
+  acknowledgeSelfUpdateBoot();
+  void resumeCoordinatedSelfUpdate().catch((error: unknown) => console.error(`[omp-web] Could not resume the approved upgrade: ${error instanceof Error ? error.message : String(error)}`));
   // In the background: the fetch can take minutes, and what needs omp reports OMP_NOT_FOUND until it lands.
   void ensureOmpRunner().catch((error: unknown) => console.error(`[omp-web] ${error instanceof Error ? error.message : String(error)}`));
   console.log(`[omp-web] Ready on ${server.url.origin}`);
