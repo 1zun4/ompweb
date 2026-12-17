@@ -74,11 +74,36 @@ test("gzip applies to compressible 200 responses only", async () => {
   for (const response of skipped) assert.equal(response.headers.get("content-encoding"), null);
 });
 
-// As under Next: gzipping a 40 MB session read cost ~1 s per request on loopback. A reverse proxy can compress API traffic.
-test("API answers are never gzipped, whatever the client accepts", async () => {
+test("the aggregate session list negotiates gzip without changing the JSON or validator", async () => {
+  const json = JSON.stringify({ sessions: [{ id: "abc", firstMessage: "Hello · 世界 ".repeat(512) }], pinnedSessionIds: ["abc"] });
+  const headers = { etag: 'W/"abc"', vary: "Cookie, Accept-Encoding", "content-type": "application/json", "cache-control": "no-store" };
+  const get = (encoding: string) => finalize("/api/sessions", new Response(json, { headers }), { "accept-encoding": encoding });
+  const compressed = get("br, GZIP;q=0.5");
+  assert.equal(compressed.headers.get("content-encoding"), "gzip");
+  assert.equal(compressed.headers.get("etag"), headers.etag);
+  assert.equal(compressed.headers.get("vary"), headers.vary);
+  assert.equal(compressed.headers.get("cache-control"), "no-store");
+  assert.equal(new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(await compressed.arrayBuffer()))), json);
+  for (const encoding of ["identity", "br", "*;q=1, gzip; q=0.000"]) {
+    const plain = get(encoding);
+    assert.equal(plain.headers.get("content-encoding"), null, encoding);
+    assert.equal(await plain.text(), json);
+  }
+  const unchanged = finalize("/api/sessions", new Response(null, { status: 304, headers }), { "accept-encoding": "gzip" });
+  assert.equal(unchanged.body, null);
+  assert.equal(unchanged.headers.get("content-encoding"), null);
+  assert.equal(unchanged.headers.get("etag"), headers.etag);
+  assert.equal(unchanged.headers.get("vary"), headers.vary);
+});
+
+test("filtered sessions, transcripts, errors, event streams and files are not gzipped", async () => {
   const json = JSON.stringify({ text: "x".repeat(2048) });
+  const headers = { "content-type": "application/json", etag: 'W/"abc"' };
   for (const [pathname, response] of [
-    ["/api/sessions", Response.json(JSON.parse(json))],
+    ["/api/sessions?id=one", Response.json(JSON.parse(json))],
+    ["/api/sessions/one", new Response(json, { headers })],
+    ["/api/sessions", new Response(json, { headers, status: 500 })],
+    ["/api/events", new Response(json, { headers: { "content-type": "text/event-stream" } })],
     ["/api/files/a.txt", new Response(json, { headers: { "content-type": "text/plain" } })],
   ] as const) {
     const answer = finalize(pathname, response, { "accept-encoding": "gzip, deflate, br" });
