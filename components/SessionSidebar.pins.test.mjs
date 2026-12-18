@@ -33,6 +33,54 @@ const session = {
   firstMessage: "hello",
 };
 
+test("a truncated response cannot strand the sidebar on a 304 without sessions", async () => {
+  let attempt = 0;
+  const tag = '"unchanged"';
+  globalThis.fetch = async (input, init = {}) => {
+    if (String(input) === "/api/projects") return Response.json({ projects: [] });
+    if (String(input) !== "/api/sessions") return new Response("{}", { status: 404 });
+    attempt++;
+    if (attempt === 1 || attempt === 3) return new Response('{"sessions":[', { headers: { ETag: tag } });
+    if (init.headers?.["If-None-Match"] === tag) return new Response(null, { status: 304 });
+    return Response.json({ sessions: [session], pinnedSessionIds: [session.id] }, { headers: { ETag: tag } });
+  };
+  render(React.createElement(SessionSidebar, { selectedSessionId: null, onSelectSession: noop, addProjectOpen: false, setAddProjectOpen: noop, onOpenArchive: noop }));
+  const refresh = () => act(async () => { window.dispatchEvent(new window.Event("online")); });
+  const pinned = () => document.querySelector(".sidebar-pinned-sessions")?.textContent.includes(session.name);
+  const listError = /Failed to load sessions/;
+  await screen.findByText(listError);
+  await refresh();
+  await waitFor(() => assert.ok(pinned()));
+  await refresh();
+  await screen.findByText(listError);
+  assert.ok(pinned());
+  await refresh();
+  await waitFor(() => assert.equal(screen.queryByText(listError), null));
+  assert.ok(pinned());
+});
+
+test("activity bursts do not starve a slow list and revalidate after it renders", async () => {
+  const requests = [];
+  let finish;
+  globalThis.fetch = async (input, init = {}) => {
+    if (String(input) === "/api/projects") return Response.json({ projects: [] });
+    if (String(input) !== "/api/sessions") return new Response("{}", { status: 404 });
+    requests.push(init.headers?.["If-None-Match"] ?? null);
+    if (requests.length === 1) return new Promise((resolve) => {
+      finish = () => resolve(Response.json({ sessions: [session], pinnedSessionIds: [session.id] }, { headers: { ETag: '"list"' } }));
+    });
+    return new Response(null, { status: 304 });
+  };
+  render(React.createElement(SessionSidebar, { selectedSessionId: null, onSelectSession: noop, addProjectOpen: false, setAddProjectOpen: noop, onOpenArchive: noop }));
+  await act(async () => {
+    window.dispatchEvent(new window.Event("online"));
+    window.dispatchEvent(new window.Event("online"));
+    finish();
+  });
+  await waitFor(() => assert.ok(document.querySelector(".sidebar-pinned-sessions")?.textContent.includes(session.name)));
+  assert.deepEqual(requests, [null, '"list"']);
+});
+
 test("a failed pin write refetches the list without its ETag so the server's pins win", async () => {
   // The server's pin list; the session list ETag follows it like the real route.
   let serverPins = ["s-x"];
