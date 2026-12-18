@@ -1,4 +1,5 @@
 import { createHash } from "crypto";
+import { ifNoneMatchSatisfied } from "@/lib/api-utils";
 import { listSessionsAllHosts } from "@/lib/hosts/session-index";
 import { getRunningRpcSessions } from "@/lib/rpc-manager";
 import { loadSessionPins } from "@/lib/session-pin-registry";
@@ -37,14 +38,13 @@ export async function GET(req: Request) {
     const pinnedSessionIds = loadSessionPins().filter((id) => listedIds.has(id));
     const body = { sessions, runningSessionIds, runningSessions, pinnedSessionIds };
     const bodyJson = JSON.stringify(body);
-    const etag = `"${createHash("sha1").update(bodyJson).digest("hex").slice(0, 16)}"`;
-
-    if (req.headers.get("if-none-match") === etag) {
-      return new Response(null, { status: 304, headers: { ETag: etag, ...SESSION_LIST_HEADERS } });
+    // Gzip and identity carry the same JSON but not the same bytes.
+    const etag = `W/"${createHash("sha1").update(bodyJson).digest("hex").slice(0, 16)}"`;
+    const headers = { ...SESSION_LIST_HEADERS, ETag: etag, Vary: "Cookie, Accept-Encoding" };
+    if (ifNoneMatchSatisfied(req.headers.get("if-none-match"), etag)) {
+      return new Response(null, { status: 304, headers });
     }
-    return new Response(bodyJson, {
-      headers: { ETag: etag, "Content-Type": "application/json", ...SESSION_LIST_HEADERS },
-    });
+    return new Response(bodyJson, { headers: { ...headers, "Content-Type": "application/json" } });
   } catch (error) {
     return Response.json(
       { error: error instanceof Error ? error.message : String(error), code: "internal_error" },
