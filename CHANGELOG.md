@@ -19,6 +19,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ### Fixed
 
+- **Verbose subagents no longer flood the host link from the runner.** The pinned runner now slims and rate-limits `subagent_event` frames at the source, mirroring the host-side slimming, so a long child reply no longer costs quadratic bytes on the uplink or backs up unboundedly in the runner under reader backpressure (#617).
 - **Image-only prompts no longer stick at "Delivering…".** The pinned runner now advertises its client-message correlation in `get_state` and carries queued message IDs in state snapshots, so the outbox settles an image-only prompt by exact message ID instead of matching queue text that is empty for an image (#611).
 - **The sidebar recovers when a session-list download is cut off.** The list's validator is now saved only after the response body has been read in full, so an interrupted download can no longer make the next refresh answer "not modified" and leave the sidebar empty until a full reload. Background refreshes that arrive while a read is in flight queue one revalidation instead of being dropped, and explicit refreshes still supersede at once (#613).
 - **In-app updates work again.** Since the omp runner moved to the oh-my-pi fork release, a coordinated update approved only the ompweb release's own assets and then failed preflight with "Missing approved external runner pin", because no ompweb release attaches a runner asset any more. The approved pin now also names the fork release the candidate's notes record and carries every platform's runner digest from it, and preflight downloads the approved runner from there, still digest-checked before any candidate code runs. Updating from 0.7.2–0.8.0 still needs one manual `npm install -g @kahme247/ompweb@latest` (or the new binary), since the old version's updater is the one that fails; in-app updates work from this version on (#608).
@@ -33,7 +34,7 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 ### Changed
 
 - **The session list downloads compressed and starts sooner.** The aggregate `/api/sessions` list now negotiates gzip (transcripts, filtered lookups and streams are unchanged), with a weak validator shared by both encodings so conditional refreshes keep working. Per-host session discovery also starts without waiting for the workspace registry read, so first sidebar rows arrive earlier on hosts with many sessions (#613).
-- **The pinned omp runner is omp 19.8.0.** `omp-runner.json` now pins the oh-my-pi fork release `v19.8.0-int.202612180717.ge2701ec`, so a fresh checkout, CI and a first install fetch the current runner, including the client-message-ID advertisement below.
+- **The pinned omp runner is omp 19.8.6.** `omp-runner.json` now pins the oh-my-pi fork release `v19.8.6-int.202612210705.ga8d0501`, so a fresh checkout, CI and a first install fetch the current runner, including the client-message-ID advertisement and the subagent-frame slimming below.
 
 ## [v0.8.0] - 2026-12-02
 
