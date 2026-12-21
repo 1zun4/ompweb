@@ -6,8 +6,9 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 
 ## [Unreleased]
 
-### Added
+## [v0.9.0] - 2026-12-21
 
+### Added
 - **Download images from the image viewer.** The full-screen preview's toolbar now includes Download, using the original image rather than its thumbnail. External images may open in a new tab instead when the browser disallows cross-origin downloads.
 - **Find the default model setting.** Settings → AI Model Defaults now links directly to OMP Model Roles.
 - **Pick any branch in the worktree picker, and keep it updated.** The Worktrees tab and the new-session screen list local and `origin` branches next to the worktrees, with search, upstream, ahead/behind, uncommitted changes and a gone upstream. Picking a branch without a checkout creates its worktree; a branch that exists only on `origin` gets a local tracking branch, also when its name is typed into **New worktree…**. **No worktree** starts a session in the project root. A worktree's branch can be kept updated: before each prompt ompweb fetches `origin/<branch>` and fast-forwards or merges it, never rebases, and leaves a tree with uncommitted changes alone. A conflict is aborted and the agent is told which files conflict; a skipped update is reported the same way.
@@ -16,9 +17,10 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 - **Let sessions on other hosts message yours without asking.** Settings → System has a switch, off by default, that lets a session on another host use `send_to_session` without a confirmation each time.
 - **See each host's CPU, memory and disk.** The sidebar's Host Resources section shows CPU, memory and the fullest disk of every host, with a warning when memory or a disk reaches 90 %. Click a host (or **Resources** in Settings → Hosts) for its full overview: CPU and load, memory, container memory limit, swap, disks, system and uptime. A host shows readings once its `ompweb host` runs this version.
 - **Continue automatically when a usage limit resets.** A turn that stops on a usage limit continues on its own once the limit resets, also after the session's process was stopped or the host restarted. A banner shows when, with **Continue now** and **Cancel**, and the sidebar marks waiting sessions. At most three continuations in a row; any message you send cancels the wait. Resets more than 24 hours away are not waited for. Turn it off in Settings → Agent & Intelligence → Automatic Retry.
+- **Subagents open in the main pane.** Clicking a subagent in the chat's Subagents panel (or an `agent://` link) shows its conversation and tool calls in the main pane instead of a dialog, and the open subagent appears under its parent in the sidebar. The parent keeps running behind it, with its draft and scroll position intact when you go back; the child view has its own URL, so reload and Back/Forward return to it.
+- **Agent-tool chains reset when a person takes part.** Cross-session `new_session` / `send_to_session` delegation no longer stops at a hardcoded chain depth of 5 after a human joins the exchange: a message a person sends to a session ends the chain there, and the depth limit itself is configurable (#591).
 
 ### Fixed
-
 - **Verbose subagents no longer flood the host link from the runner.** The pinned runner now slims and rate-limits `subagent_event` frames at the source, mirroring the host-side slimming, so a long child reply no longer costs quadratic bytes on the uplink or backs up unboundedly in the runner under reader backpressure (#617).
 - **Image-only prompts no longer stick at "Delivering…".** The pinned runner now advertises its client-message correlation in `get_state` and carries queued message IDs in state snapshots, so the outbox settles an image-only prompt by exact message ID instead of matching queue text that is empty for an image (#611).
 - **The sidebar recovers when a session-list download is cut off.** The list's validator is now saved only after the response body has been read in full, so an interrupted download can no longer make the next refresh answer "not modified" and leave the sidebar empty until a full reload. Background refreshes that arrive while a read is in flight queue one revalidation instead of being dropped, and explicit refreshes still supersede at once (#613).
@@ -30,15 +32,14 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 - **New sessions use the default model you just saved.** Saving OMP model roles now restarts the utility process that reports the default model, so a new session preselects the saved default right away instead of keeping the previous one until that process idled out (#602).
 - **Messages from other sessions reach a running session right away.** `send_to_session` steers the target's running turn instead of failing or waiting behind it until the turn ends; an idle target starts a new turn with the message.
 - **Session export refuses paths cmd.exe would read as syntax.** With a `.cmd`/`.bat` omp launcher on Windows, exporting a session whose path contains characters such as `&` now fails with a clear error instead of passing the path through `cmd.exe /c`, where it could break out of the intended argument. A real `.exe` launcher is unaffected (#609).
+- **The Git panel lists changes for symlinked project paths.** Opening a project through a directory symlink made the panel report no changes even though `git status` listed modified tracked files; status entries are now matched against the canonical repository root, and tracked symlink entries stay selectable (#322).
+- **Reloading a session keeps the real conversation tip.** When omp appends an out-of-band entry (async usage records, branch-appended messages) after the active tip, the session now reopens at the persisted `activeLeafId` instead of walking back from that trailing entry.
+- **Held messages no longer wait forever on a wedged session.** When a session's status reads stop answering, its child process is recycled instead of every dispatch retry answering `session_state_timeout` indefinitely, so queued messages are delivered rather than held for days.
+- **Markdown tables preserve normal word boundaries.** Table columns no longer inherit emergency word-breaking or overflow-wrapping rules from their containing views. Descriptions and prices containing ordinary spaces (such as `1 500`) can still wrap at those spaces, and tables wider than the message use their existing horizontal scrollbar.
 
 ### Changed
-
 - **The session list downloads compressed and starts sooner.** The aggregate `/api/sessions` list now negotiates gzip (transcripts, filtered lookups and streams are unchanged), with a weak validator shared by both encodings so conditional refreshes keep working. Per-host session discovery also starts without waiting for the workspace registry read, so first sidebar rows arrive earlier on hosts with many sessions (#613).
 - **The pinned omp runner is omp 19.8.6.** `omp-runner.json` now pins the oh-my-pi fork release `v19.8.6-int.202612210705.ga8d0501`, so a fresh checkout, CI and a first install fetch the current runner, including the client-message-ID advertisement and the subagent-frame slimming below.
-
-### Fixed
-
-- **Markdown tables preserve normal word boundaries.** Table columns no longer inherit emergency word-breaking or overflow-wrapping rules from their containing views. Descriptions and prices containing ordinary spaces (such as `1 500`) can still wrap at those spaces, and tables wider than the message use their existing horizontal scrollbar.
 
 ## [v0.8.0] - 2026-12-02
 
