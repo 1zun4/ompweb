@@ -36,6 +36,10 @@ All notable changes to **omp-web** (`@kahme247/ompweb`) are documented in this f
 - **The session list downloads compressed and starts sooner.** The aggregate `/api/sessions` list now negotiates gzip (transcripts, filtered lookups and streams are unchanged), with a weak validator shared by both encodings so conditional refreshes keep working. Per-host session discovery also starts without waiting for the workspace registry read, so first sidebar rows arrive earlier on hosts with many sessions (#613).
 - **The pinned omp runner is omp 19.8.6.** `omp-runner.json` now pins the oh-my-pi fork release `v19.8.6-int.202612210705.ga8d0501`, so a fresh checkout, CI and a first install fetch the current runner, including the client-message-ID advertisement and the subagent-frame slimming below.
 
+### Fixed
+
+- **Markdown tables preserve normal word boundaries.** Table columns no longer inherit emergency word-breaking or overflow-wrapping rules from their containing views. Descriptions and prices containing ordinary spaces (such as `1 500`) can still wrap at those spaces, and tables wider than the message use their existing horizontal scrollbar.
+
 ## [v0.8.0] - 2026-12-02
 
 ### Added
