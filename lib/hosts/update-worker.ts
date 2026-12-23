@@ -437,23 +437,27 @@ export async function extractHostReleaseArchive(archive: string, root: string, s
 export function validateApprovedReleasePin(value: unknown, version?: string, repo?: string): ApprovedReleasePin {
   const record = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
   const invalid = (): never => { throw new Error("Invalid approved release pin"); };
-  if (!record(value) || !["assets,releaseRepo,version", "assets,npm,releaseRepo,version"].includes(Object.keys(value).sort().join(","))
+  if (!record(value) || !["assets,releaseRepo,version", "assets,npm,releaseRepo,version", "assets,releaseRepo,runner,version", "assets,npm,releaseRepo,runner,version"].includes(Object.keys(value).sort().join(","))
     || typeof value.version !== "string" || value.version.length > 100 || !HOST_VERSION_PATTERN.test(value.version) || version !== undefined && value.version !== version
     || typeof value.releaseRepo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(value.releaseRepo) || repo !== undefined && value.releaseRepo !== repo
     || !record(value.assets) || !Object.keys(value.assets).length || Object.keys(value.assets).length > 10
-    || value.npm !== undefined && (!record(value.npm) || Object.keys(value.npm).sort().join(",") !== "integrity,tarball")) return invalid();
+    || value.npm !== undefined && (!record(value.npm) || Object.keys(value.npm).sort().join(",") !== "integrity,tarball")
+    || value.runner !== undefined && (!record(value.runner) || Object.keys(value.runner).sort().join(",") !== "repo,tag"
+      || typeof value.runner.repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(value.runner.repo)
+      || typeof value.runner.tag !== "string" || !/^v\d+\.\d+\.\d+-int\.\d{12}\.g[0-9a-f]{7}$/.test(value.runner.tag))) return invalid();
   const assets: Record<string, string> = {};
   for (const name of Object.keys(value.assets).sort()) {
     const digest = value.assets[name];
     if (!/^ompweb-(?:(?:linux|darwin)-(?:x64|arm64)\.tar\.gz|windows-x64\.zip|omp-(?:(?:linux|darwin)-(?:x64|arm64)|windows-x64\.exe))$/.test(name) || typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) return invalid();
     assets[name] = digest;
   }
-  if (value.npm === undefined) return { version: value.version, releaseRepo: value.releaseRepo, assets };
+  const runner = value.runner === undefined ? undefined : { repo: (value.runner as Record<string, unknown>).repo as string, tag: (value.runner as Record<string, unknown>).tag as string };
+  if (value.npm === undefined) return { version: value.version, releaseRepo: value.releaseRepo, assets, ...(runner ? { runner } : {}) };
   const { tarball, integrity } = value.npm as Record<string, unknown>;
   if (tarball !== `https://registry.npmjs.org/@kahme247/ompweb/-/ompweb-${value.version}.tgz`
     || typeof integrity !== "string" || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)
     || `sha512-${Buffer.from(integrity.slice(7), "base64").toString("base64")}` !== integrity) return invalid();
-  return { version: value.version, releaseRepo: value.releaseRepo, assets, npm: { tarball: tarball as string, integrity } };
+  return { version: value.version, releaseRepo: value.releaseRepo, assets, npm: { tarball: tarball as string, integrity }, ...(runner ? { runner } : {}) };
 }
 
 export interface HostReleaseSource {
@@ -662,7 +666,10 @@ export async function preflightHostRelease(d: HostReleasePreflightInput, release
       if (!digest) throw new Error("Missing approved external runner pin");
       const partial = `${runner}.${randomUUID()}.partial`;
       try {
-        const actual = await downloadHostUpdateFile(`https://github.com/${pin.releaseRepo}/releases/download/v${pin.version}/${asset}`, partial, HOST_RELEASE_MAX_MEMBER);
+        // Since #520 the runner is the fork release's asset (pin.runner, #608); older pins name the ompweb release's.
+        const actual = await downloadHostUpdateFile(pin.runner
+          ? `https://github.com/${pin.runner.repo}/releases/download/${pin.runner.tag}/${asset}`
+          : `https://github.com/${pin.releaseRepo}/releases/download/v${pin.version}/${asset}`, partial, HOST_RELEASE_MAX_MEMBER);
         if (actual !== `sha256:${digest}`) throw new Error("Approved runner digest mismatch");
         chmodSync(partial, 0o755);
         renameSync(partial, runner);

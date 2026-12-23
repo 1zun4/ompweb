@@ -1040,7 +1040,7 @@ function OAuthDetail({ provider, onRefresh }: { provider: OAuthProvider; onRefre
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false, focusProvider }: { onClose: () => void; onSelectTab?: (tab: SettingsTab) => void; onSaved?: () => void; embedded?: boolean; focusProvider?: { id: string } | null }) {
+export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false, focusProvider, initialModelRoles = false }: { onClose: () => void; onSelectTab?: (tab: SettingsTab) => void; onSaved?: () => void; embedded?: boolean; focusProvider?: { id: string } | null; initialModelRoles?: boolean }) {
   const { t, tn } = useI18n();
   const isMobile = useIsMobile();
   const [config, setConfig] = useState<ModelsFileData>({ providers: {} });
@@ -1048,9 +1048,9 @@ export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false, 
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedOk, setSavedOk] = useState(false);
-  const [subTab, setSubTab] = useState<"connected" | "custom" | "system">("connected");
-  const [systemTab, setSystemTab] = useState<"registry" | "picker" | "roles" | "fallbacks">("registry");
-  const [selection, setSelection] = useState<Selection | null>(null);
+  const [subTab, setSubTab] = useState<"connected" | "custom" | "system">(initialModelRoles ? "system" : "connected");
+  const [systemTab, setSystemTab] = useState<"registry" | "picker" | "roles" | "fallbacks">(initialModelRoles ? "roles" : "registry");
+  const [selection, setSelection] = useState<Selection | null>(initialModelRoles ? { type: "roles" } : null);
   const [oauthProviders, setOauthProviders] = useState<OAuthProvider[]>([]);
   const [oauthLoaded, setOauthLoaded] = useState(false);
   const [apiKeyProviders, setApiKeyProviders] = useState<ApiKeyProvider[]>([]);
@@ -1132,7 +1132,7 @@ export function ModelsConfig({ onClose, onSelectTab, onSaved, embedded = false, 
   }, [loadConfig, loadOAuthProviders, loadApiKeyProviders, loadRuntimeModels]);
 
   // Opened from a provider usage row: show that provider once the lists are in, once per request.
-  const focusedRef = useRef<{ id: string } | null>(null);
+  const focusedRef = useRef<{ id: string } | null>(initialModelRoles ? focusProvider ?? null : null);
   useEffect(() => {
     if (!focusProvider || focusedRef.current === focusProvider) return;
     const type = oauthProviders.some((p) => p.id === focusProvider.id)

@@ -13,8 +13,13 @@ export interface HostUpdateCompatibility {
 export interface ApprovedReleasePin {
   version: string;
   releaseRepo: string;
+  /** SHA-256 by asset name: the release archives, and the `ompweb-omp-*` runner assets (from `runner`'s release when
+   * present, else from the ompweb release itself, as pre-#520 releases attached them). */
   assets: Record<string, string>;
   npm?: { tarball: string; integrity: string };
+  /** The fork release this version's runner is fetched from (its release notes' `omp:` line, #608): ompweb releases
+   * attach no runner asset, so the approved runner digests in `assets` name that release's assets. */
+  runner?: { repo: string; tag: string };
 }
 
 /**

@@ -233,7 +233,7 @@ interface CommittedTranscriptProps {
   isNew: boolean;
   forkingEntryId: string | null;
   editingEntryId: string | null;
-  handleFork: (entryId: string, editPrompt: boolean) => void;
+  handleFork: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   handleEdit: (entryId: string, content: string) => Promise<boolean>;
   modelNames: Record<string, string>;
   messageCwd: string | undefined;
@@ -313,6 +313,7 @@ const CommittedTranscript = memo(function CommittedTranscript({
         entryId={entryIds[idx]}
         forkEntryId={forkTarget?.entryId}
         forkEditsPrompt={forkTarget?.editPrompt}
+        forkClonesSession={forkTarget?.clone}
         onFork={canOfferFork ? handleFork : undefined}
         forking={forkingEntryId === forkTarget?.entryId}
         forkDisabled={historyMutationPending}
@@ -467,7 +468,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
     sessionIdRef, messagesEndRef, scrollContainerRef, holdScrollPosition,
     handleSend, handleAbort, handleFork, handleEdit, handleModelChange, retrySession,
     handleSteer, handleFollowUp, handleAbortCompaction, handleCompact,
-    heldMessages, deleteHeldMessage, retryHeldMessage,
+    heldMessages, deleteHeldMessage, retryHeldMessage, followHeldMessages,
     removeQueuedMessage, promoteQueuedToSteer,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
     handleThinkingLevelChange, handleFastModeChange, handleSlowModeChange, handleCycleModel, handleCycleThinkingLevel, handleAbortRetry, cancelScheduledPrompt, sendScheduledPromptNow, loadSlashCommands,
@@ -1400,7 +1401,7 @@ export function ChatWindow({ session, selectedSubagentId, onSelectSubagent, onSu
 
             {/* After the live turn, in submission order: what omp does not have yet. */}
             {heldMessages.map((held) => (
-              <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} onDelete={deleteHeldMessage} onRetry={retryHeldMessage} />
+              <HeldMessageView key={held.id} held={held} hostLabel={hostLabel} onDelete={deleteHeldMessage} onRetry={retryHeldMessage} onReveal={followHeldMessages} />
             ))}
 
             <div ref={messagesEndRef} />
