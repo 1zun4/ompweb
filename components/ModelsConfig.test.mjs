@@ -155,3 +155,19 @@ test("focusProvider waits for OAuth list to settle before selecting apikey", asy
   });
   await screen.findByText("Subscription");
 });
+
+test("model roles opened from settings ignore an earlier provider focus", async (t) => {
+  t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === "/api/auth/providers") return Response.json({ providers: [{ id: "anthropic", name: "Anthropic", loggedIn: false }] });
+    if (url === "/api/auth/all-providers") return Response.json({ providers: [] });
+    if (url === "/api/models-config") return Response.json({ providers: {} });
+    if (url === "/api/models") return Response.json({ modelList: [], connectedProviders: [] });
+    return Response.json({});
+  });
+
+  await act(async () => {
+    render(createElement(ModelsConfig, { onClose: () => {}, embedded: true, focusProvider: { id: "anthropic" }, initialModelRoles: true }));
+    await new Promise((r) => setTimeout(r, 30));
+  });
+  assert.equal(screen.queryByText("Subscription"), null);
+});
