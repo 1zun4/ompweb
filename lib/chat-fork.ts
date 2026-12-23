@@ -14,16 +14,21 @@
  *   composer (edit-and-resend, like omp's TUI `/branch`);
  * - an assistant reply forks at the NEXT user prompt, so the new session keeps
  *   that reply (and the rest of its turn) in its history;
- * - the newest reply has no next prompt, so it falls back to its own turn's
- *   prompt with the edit-and-resend prefill (#103).
+ * - the newest reply has no next prompt to branch at, so it clones the whole
+ *   session instead (the runner's bare `fork`, like the TUI's `/fork`):
+ *   branching at its own turn's prompt would discard the reply (#365).
  * Editing the first prompt would fork into an empty session, so rows that
  * resolve to that have no fork target, nor do rows with no usable user entry.
+ * A clone keeps everything, so the newest reply of a single-turn session
+ * still offers one.
  */
 
 export interface ForkTarget {
   entryId: string;
   /** Put the branched prompt's text back into the composer. */
   editPrompt: boolean;
+  /** Clone the whole session (bare runner `fork`) instead of branching at `entryId`. */
+  clone?: boolean;
 }
 
 export function resolveForkTargets(
@@ -34,9 +39,17 @@ export function resolveForkTargets(
   const roles = messages.map((message) => (message.branchSummary ? "branchSummary" : message.role));
   const targets: (ForkTarget | undefined)[] = roles.map(() => undefined);
   let nextUserEntryId: string | undefined;
+  // A clone copies the whole session, so it is only the newest reply's
+  // fork: an earlier reply with a later prompt (even one whose entry id is
+  // missing) must not clone turns that came after it.
+  const hasLaterUser: boolean[] = roles.map(() => false);
+  let laterUser = false;
   for (let index = roles.length - 1; index >= 0; index--) {
-    if (roles[index] === "user") nextUserEntryId = entryIds[index];
-    else if (roles[index] === "assistant" && nextUserEntryId) {
+    hasLaterUser[index] = laterUser;
+    if (roles[index] === "user") {
+      laterUser = true;
+      nextUserEntryId = entryIds[index];
+    } else if (roles[index] === "assistant" && nextUserEntryId) {
       targets[index] = { entryId: nextUserEntryId, editPrompt: false };
     }
   }
@@ -48,8 +61,10 @@ export function resolveForkTargets(
       ownIsFirstPrompt = index === 0;
       ownUserEntryId = entryIds[index];
     }
-    if (targets[index] || !ownUserEntryId || ownIsFirstPrompt) continue;
-    if (roles[index] === "user" || roles[index] === "assistant") {
+    if (targets[index] || !ownUserEntryId) continue;
+    if (roles[index] === "assistant" && !hasLaterUser[index]) {
+      targets[index] = { entryId: entryIds[index] ?? ownUserEntryId, editPrompt: false, clone: true };
+    } else if (!ownIsFirstPrompt && (roles[index] === "user" || roles[index] === "assistant")) {
       targets[index] = { entryId: ownUserEntryId, editPrompt: true };
     }
   }

@@ -4178,7 +4178,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
 
   // editPrompt: omp's `branch` drops the chosen user prompt from the fork and
   // returns its text — put it in the fork's composer (edit-and-resend).
-  const handleFork = useCallback(async (entryId: string, editPrompt: boolean) => {
+  const handleFork = useCallback(async (entryId: string, editPrompt: boolean, clone?: boolean) => {
     if (bashRunningRef.current || agentRunningRef.current || forkInFlightRef.current || editInFlightRef.current) return;
     const sid = sessionIdRef.current;
     if (!sid) return;
@@ -4188,6 +4188,9 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
       const result = await sendAgentCommand<{ cancelled?: boolean; newSessionId?: string; text?: string }>(sid, {
         type: "fork",
         entryId,
+        // The newest reply clones the whole session; entryId only names the
+        // row for the forking state (lib/chat-fork.ts, #365).
+        ...(clone ? { clone: true } : {}),
       });
       const { cancelled, newSessionId, text } = result ?? {};
       if (!cancelled && newSessionId) {
@@ -4708,6 +4711,8 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
   const handleSteer = useCallback((message: string, images?: AttachedImage[], uploads?: string[], uploadProofs?: Record<string, string>) => handleQueued("steer", message, images, uploads, uploadProofs), [handleQueued]);
   const handleFollowUp = useCallback((message: string, images?: AttachedImage[], uploads?: string[], uploadProofs?: Record<string, string>) => handleQueued("followUp", message, images, uploads, uploadProofs), [handleQueued]);
 
+  // A held bubble that appears late (HeldMessageView's reveal delay) re-runs the follow-scroll effect.
+  const followHeldMessages = useCallback(() => setHeldFollow((n) => n + 1), []);
   const heldMessagesRef = useRef(heldMessages);
   heldMessagesRef.current = heldMessages;
   localOutboxRef.current = localOutbox;
@@ -5232,7 +5237,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
     cancelScheduledPrompt, sendScheduledPromptNow,
     retrySession: () => { const sid = sessionIdRef.current; if (sid) void loadSession(sid, true, true); },
     handleCompact, handleHandoff, handleSteer, handleFollowUp, handleAbortCompaction,
-    heldMessages, deleteHeldMessage, retryHeldMessage,
+    heldMessages, deleteHeldMessage, retryHeldMessage, followHeldMessages,
     handleBuiltinSlashCommand, togglePreCompactionHistory,
     handleToolPresetChange, handleThinkingLevelChange: changeThinking, loadSlashCommands, removeQueuedMessage, promoteQueuedToSteer, setActiveLeafId, setData, setMessages,
     dispatch, setAgentRunning, setForkingEntryId,

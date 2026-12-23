@@ -175,7 +175,9 @@ interface Props {
   forkEntryId?: string;
   /** Forking puts the branched prompt back into the composer (edit-and-resend). */
   forkEditsPrompt?: boolean;
-  onFork?: (entryId: string, editPrompt: boolean) => void;
+  /** Forking clones the whole session (the newest reply; see lib/chat-fork.ts). */
+  forkClonesSession?: boolean;
+  onFork?: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
   onEdit?: (entryId: string, content: string) => Promise<boolean>;
@@ -238,6 +240,7 @@ export function areMessageViewPropsEqual(prev: Props, next: Props): boolean {
     && Object.is(prev.entryId, next.entryId)
     && Object.is(prev.forkEntryId, next.forkEntryId)
     && Object.is(prev.forkEditsPrompt, next.forkEditsPrompt)
+    && Object.is(prev.forkClonesSession, next.forkClonesSession)
     && Object.is(prev.onFork, next.onFork)
     && Object.is(prev.forking, next.forking)
     && Object.is(prev.forkDisabled, next.forkDisabled)
@@ -254,7 +257,7 @@ export function areMessageViewPropsEqual(prev: Props, next: Props): boolean {
     && (!prev.isStreaming || Object.is(prev.liveTokensPerSecond, next.liveTokensPerSecond));
 }
 
-export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, forkEntryId, forkEditsPrompt, onFork, forking, forkDisabled, onEdit, editing, editDisabled, showTimestamp, prevTimestamp, sessionId, toolCallsDefaultCollapsed = true, expandThinkingByDefault = false, hideThinking = false, sourceBlockIndices, liveTokensPerSecond }: Props) {
+export const MessageView = memo(function MessageView({ message, isStreaming, toolResults, modelNames, cwd, onOpenFile, entryId, forkEntryId, forkEditsPrompt, forkClonesSession, onFork, forking, forkDisabled, onEdit, editing, editDisabled, showTimestamp, prevTimestamp, sessionId, toolCallsDefaultCollapsed = true, expandThinkingByDefault = false, hideThinking = false, sourceBlockIndices, liveTokensPerSecond }: Props) {
   if (message.role === "user") {
     const user = message as UserMessage;
     if (user.origin) return <OriginMessageView message={user} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} forkDisabled={forkDisabled} onEdit={onEdit} editing={editing} editDisabled={editDisabled} />;
@@ -262,7 +265,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
     return <UserMessageView message={user} cwd={cwd} onOpenFile={onOpenFile} sessionId={sessionId} entryId={entryId} onFork={onFork} forking={forking} forkDisabled={forkDisabled} onEdit={onEdit} editing={editing} editDisabled={editDisabled} />;
   }
   if (message.role === "assistant") {
-    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} forkEntryId={forkEntryId} forkEditsPrompt={forkEditsPrompt} onFork={onFork} forking={forking} forkDisabled={forkDisabled} toolCallsDefaultCollapsed={toolCallsDefaultCollapsed} expandThinkingByDefault={expandThinkingByDefault} hideThinking={hideThinking} sourceBlockIndices={sourceBlockIndices} liveTokensPerSecond={liveTokensPerSecond} />;
+    return <AssistantMessageView message={message as AssistantMessage} isStreaming={isStreaming} toolResults={toolResults} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} forkEntryId={forkEntryId} forkEditsPrompt={forkEditsPrompt} forkClonesSession={forkClonesSession} onFork={onFork} forking={forking} forkDisabled={forkDisabled} toolCallsDefaultCollapsed={toolCallsDefaultCollapsed} expandThinkingByDefault={expandThinkingByDefault} hideThinking={hideThinking} sourceBlockIndices={sourceBlockIndices} liveTokensPerSecond={liveTokensPerSecond} />;
   }
   if (message.role === "toolResult") {
     // Rendered inline under its toolCall — skip standalone rendering if paired
@@ -306,12 +309,14 @@ function imageBlockSrc(img: ImageContent): string {
  * omp's `branch` command accepts a user-message entry only (an assistant entry
  * answers "Invalid entry ID for branching"), so `entryId` is the branch point
  * resolved by `resolveForkTargets` — for an assistant reply, the next user
- * prompt, so the reply stays in the fork's history.
+ * prompt, so the reply stays in the fork's history. The newest reply has no
+ * next prompt, so it clones the whole session instead (`clone`, #365).
  */
-function ForkSessionButton({ entryId, editPrompt, onFork, forking, forkDisabled }: {
+function ForkSessionButton({ entryId, editPrompt, clone, onFork, forking, forkDisabled }: {
   entryId: string;
   editPrompt: boolean;
-  onFork: (entryId: string, editPrompt: boolean) => void;
+  clone?: boolean;
+  onFork: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
 }) {
@@ -330,7 +335,7 @@ function ForkSessionButton({ entryId, editPrompt, onFork, forking, forkDisabled 
       description={t(editPrompt ? "messageView.forkConfirmEditBody" : "messageView.forkConfirmBody")}
       confirmLabel={t("messageView.newSession")}
       cancelLabel={t("chatInput.cancel")}
-      onConfirm={() => { setConfirmingId(null); if (!blocked) onFork(entryId, editPrompt); }}
+      onConfirm={() => { setConfirmingId(null); if (!blocked) onFork(entryId, editPrompt, clone); }}
     />
     <Tooltip content={forking ? t("messageView.creatingSession") : t("messageView.newSessionTitle")}>
       <button
@@ -378,7 +383,7 @@ function UserMessageView({ message, cwd, onOpenFile, sessionId, entryId, onFork,
   onOpenFile?: (filePath: string) => void;
   sessionId?: string;
   entryId?: string;
-  onFork?: (entryId: string, editPrompt: boolean) => void;
+  onFork?: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
   onEdit?: (entryId: string, content: string) => Promise<boolean>;
@@ -563,17 +568,34 @@ const heldActionStyle = {
   fontSize: 11, whiteSpace: "nowrap",
 } as const;
 
+/** How long a queued (follow-up or steer) held message stays hidden: omp's queue chip usually replaces it sooner. */
+const QUEUED_HELD_REVEAL_MS = 1000;
+
 /** A message omp-web holds until omp has it (docs/specs/2026-11-04-message-outbox-design.md O1): dimmed, after the
  * live turn, naming the leg it waits on. Delete only while nothing of it can have reached omp; Retry a failed one. */
-export function HeldMessageView({ held, hostLabel, onDelete, onRetry }: {
+export function HeldMessageView({ held, hostLabel, onDelete, onRetry, onReveal }: {
   held: HeldMessage;
   hostLabel?: string;
   onDelete?: (id: string) => void;
   onRetry?: (id: string) => void;
+  /** Called when a bubble that started hidden appears, so the chat can follow it. */
+  onReveal?: () => void;
 }) {
   const { t, locale } = useI18n();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [confirmingRetry, setConfirmingRetry] = useState(false);
+  // A queued message that is on its way would flash here before becoming omp's queue chip; one known not to be queued
+  // (failed, host offline) shows at once, and an idle prompt always does. Once shown, it stays shown.
+  const deferred = held.mode !== "prompt" && held.state !== "failed" && held.state !== "waiting_host";
+  const [revealed, setRevealed] = useState(!deferred);
+  useEffect(() => {
+    if (revealed) return;
+    const reveal = () => { setRevealed(true); onReveal?.(); };
+    if (!deferred) return reveal();
+    const timer = setTimeout(reveal, QUEUED_HELD_REVEAL_MS);
+    return () => clearTimeout(timer);
+  }, [revealed, deferred, onReveal]);
+  if (!revealed && deferred) return null;
   const failed = held.state === "failed";
   const status = failed
     ? held.mayHaveBeenSent ? t("heldMessage.mayHaveBeenSent") : held.error ? t("heldMessage.notSentReason", { reason: held.error }) : t("heldMessage.notSent")
@@ -698,6 +720,7 @@ function AssistantMessageView({
   entryId,
   forkEntryId,
   forkEditsPrompt = false,
+  forkClonesSession = false,
   onFork,
   forking,
   forkDisabled,
@@ -720,7 +743,8 @@ function AssistantMessageView({
   /** User entry omp's `branch` command accepts for this reply (see lib/chat-fork.ts). */
   forkEntryId?: string;
   forkEditsPrompt?: boolean;
-  onFork?: (entryId: string, editPrompt: boolean) => void;
+  forkClonesSession?: boolean;
+  onFork?: (entryId: string, editPrompt: boolean, clone?: boolean) => void;
   forking?: boolean;
   forkDisabled?: boolean;
   toolCallsDefaultCollapsed: boolean;
@@ -970,7 +994,7 @@ function AssistantMessageView({
                 </button>
               </Tooltip>
             )}
-            {canFork && <ForkSessionButton entryId={forkEntryId!} editPrompt={forkEditsPrompt} onFork={onFork!} forking={forking} forkDisabled={forkDisabled} />}
+            {canFork && <ForkSessionButton entryId={forkEntryId!} editPrompt={forkEditsPrompt} clone={forkClonesSession} onFork={onFork!} forking={forking} forkDisabled={forkDisabled} />}
           </div>
           {time && <span style={{ fontSize: 10, color: "var(--text-dim)", marginLeft: "auto" }}>{time}</span>}
         </div>

@@ -59,7 +59,31 @@ async function candidateIdentity(version: string, includeNpm = true): Promise<{ 
     if (Object.hasOwn(assets, asset.name)) throw new UpgradePlanError("release_integrity", "The candidate release has duplicate platform assets");
     assets[asset.name] = asset.digest.slice(7);
   }
-  let pin = validateApprovedReleasePin({ version, releaseRepo: repo, assets }, version, repo);
+  // Since #520 an ompweb release attaches no runner asset: the runner is the fork release's, which the release notes
+  // name (`omp: <repo> <tag>`, written by the publish workflow for the runner it baked in). Pin that release's runner
+  // digests too, or every coordinated update fails preflight with "Missing approved external runner pin" (#608). A
+  // release that still attaches its own runner assets (pre-#520) needs no fork pin.
+  const runnerLine = typeof release.body === "string" ? [...release.body.matchAll(/^omp: ([\w.-]+\/[\w.-]+) (v\d+\.\d+\.\d+-int\.\d{12}\.g[0-9a-f]{7})$/gm)] : [];
+  let runner: ApprovedReleasePin["runner"];
+  if (runnerLine.length > 1) throw new UpgradePlanError("release_integrity", "The candidate release notes name more than one omp runner");
+  if (runnerLine.length === 1) {
+    runner = { repo: runnerLine[0][1], tag: runnerLine[0][2] };
+    const fork: unknown = JSON.parse((await fetchHostUpdateBytes(`https://api.github.com/repos/${runner.repo}/releases/tags/${runner.tag}`, 2 * 1024 * 1024)).toString("utf8"));
+    if (!isRecord(fork) || fork.tag_name !== runner.tag || fork.draft === true || !Array.isArray(fork.assets)) {
+      throw new UpgradePlanError("release_integrity", "The candidate's omp runner release could not be verified");
+    }
+    for (const asset of fork.assets) {
+      if (!isRecord(asset) || typeof asset.name !== "string" || !/^ompweb-omp-(?:(?:linux|darwin)-(?:x64|arm64)|windows-x64\.exe)$/.test(asset.name)) continue;
+      if (typeof asset.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) throw new UpgradePlanError("release_integrity", "A candidate runner asset has no verified digest");
+      if (Object.hasOwn(assets, asset.name) && assets[asset.name] !== asset.digest.slice(7)) throw new UpgradePlanError("release_integrity", "The candidate release and its runner release disagree on a runner asset");
+      assets[asset.name] = asset.digest.slice(7);
+    }
+    const platforms = ["ompweb-omp-linux-x64", "ompweb-omp-linux-arm64", "ompweb-omp-darwin-x64", "ompweb-omp-darwin-arm64", "ompweb-omp-windows-x64.exe"];
+    if (!platforms.every((name) => Object.hasOwn(assets, name))) throw new UpgradePlanError("release_integrity", "The candidate's omp runner release does not attach every platform's runner");
+  }
+  // No `omp:` line and no attached runner: an operator-runner override (OMP_WEB_OMP_BIN) needs no runner pin, and
+  // preflight still refuses a pinned candidate whose runner it cannot verify, so the plan is not refused here.
+  let pin = validateApprovedReleasePin({ version, releaseRepo: repo, assets, ...(runner ? { runner } : {}) }, version, repo);
   if (npmBytes !== null) {
     try {
       const npm: unknown = JSON.parse(npmBytes.toString("utf8"));

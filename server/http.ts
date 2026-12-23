@@ -36,8 +36,9 @@ function acceptsGzip(header: string | null): boolean {
 }
 
 /**
- * Security headers (overwriting the handler's), the index cache policy and gzip, on a fresh Response. API answers are
- * never gzipped, as under Next: compressing a 40 MB session read cost ~1 s per request; a reverse proxy can do it.
+ * Security headers (overwriting the handler's), the index cache policy and gzip, on a fresh Response.
+ * Only the aggregate session list opts into API compression with a weak ETag. Keep transcript reads
+ * uncompressed: gzipping a 40 MB session cost ~1 s per request on loopback.
  */
 export function finalizeResponse(request: Request, response: Response): Response {
   const { pathname } = new URL(request.url);
@@ -49,7 +50,7 @@ export function finalizeResponse(request: Request, response: Response): Response
   let body = response.body;
   if (
     body
-    && !pathname.startsWith("/api/")
+    && (!pathname.startsWith("/api/") || (pathname === "/api/sessions" && headers.get("etag")?.startsWith("W/")))
     && acceptsGzip(request.headers.get("accept-encoding"))
     && response.status === 200
     && !headers.has("content-encoding")

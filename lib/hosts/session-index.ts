@@ -188,21 +188,31 @@ export function invalidateLocalSessionLists(sessionFile?: string): void {
   invalidateHostSessionList(LOCAL_HOST_ID);
 }
 
+async function refreshProjectRegistry(id: string, lists: HostLists): Promise<void> {
+  const host = getHost(id);
+  if (!host || !isLinkUp(host.status())) return;
+  try {
+    lists.projects = await host.sessionOps.listProjects();
+  } catch {
+    // Keep the last registry.
+  }
+}
+
 /** Each host's projects (its registry plus session-discovered ones), this machine first, tagged with `hostId`. */
 export async function listProjectsAllHosts(): Promise<ManagedProject[]> {
   const pools = loadPools();
   const bindings = poolProjectBindings(pools);
   const perHost = await Promise.all(hostIds().map(async (id) => {
-    const host = getHost(id);
     const lists = hostLists(id);
-    if (host && isLinkUp(host.status())) {
-      try {
-        lists.projects = await host.sessionOps.listProjects();
-      } catch {
-        // Keep the last registry.
-      }
-    }
-    const discovered = (await hostSessions(id)).map((session) => session.projectRoot ?? session.cwd).filter(Boolean);
+    const generation = lists.generation;
+    const discovery = hostSessions(id);
+    await refreshProjectRegistry(id, lists);
+    // An invalidation during the registry read can leave the old RPC blocked
+    // even after its replacement has populated the cache.
+    if (generation === lists.generation) await discovery;
+    // A forced refresh can replace the list without changing its generation.
+    const sessions = generation === lists.generation ? lists.sessions : await hostSessions(id);
+    const discovered = sessions.map((session) => session.projectRoot ?? session.cwd).filter(Boolean);
     // Only this machine's paths resolve here; another host's are never resolved on this machine.
     return mergeProjects({ version: 1, projects: lists.projects }, discovered, id === LOCAL_HOST_ID ? undefined : (path) => path).map((project) => ({ ...project, hostId: id }));
   }));

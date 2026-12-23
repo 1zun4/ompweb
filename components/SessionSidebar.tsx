@@ -297,7 +297,15 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
   // Set once the first /api/sessions fetch settles (success OR failure) so the
   // initial-restore effect can stop waiting on a load that never yields rows.
   const initialLoadedRef = useRef(false);
-  const loadSessions = useCallback(async (showLoading = false) => {
+  const refreshQueuedRef = useRef(false);
+  const loadSessions = useCallback(async function loadSessions(showLoading = false, background = false): Promise<void> {
+    // Repeated activity can otherwise cancel every download before its body arrives.
+    // Explicit refreshes and mutations still supersede an in-flight read.
+    if (background && sessionsAbortRef.current) {
+      refreshQueuedRef.current = true;
+      return;
+    }
+    refreshQueuedRef.current = false;
     sessionsAbortRef.current?.abort();
     const controller = new AbortController();
     sessionsAbortRef.current = controller;
@@ -312,11 +320,16 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
       const headers: Record<string, string> = {};
       if (sessionsEtagRef.current) headers["If-None-Match"] = sessionsEtagRef.current;
       const res = await fetch("/api/sessions", { headers, signal: controller.signal });
-      if (res.status === 304) return;
+      controller.signal.throwIfAborted();
+      if (res.status === 304) {
+        setError(null);
+        return;
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const etag = res.headers.get("ETag");
-      if (etag) sessionsEtagRef.current = etag;
       const data = await res.json() as { sessions: SessionInfo[]; runningSessionIds?: string[]; runningSessions?: Array<LivePlace & { id: string }>; pinnedSessionIds?: string[] };
+      controller.signal.throwIfAborted();
+      // A truncated body must not leave a validator for rows we never received.
+      sessionsEtagRef.current = res.headers.get("ETag");
       setAllSessions(data.sessions);
       const pins = data.pinnedSessionIds ?? [];
       const currentPins = pinnedSessionIdsRef.current;
@@ -338,13 +351,15 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
           setRunningSessionPlaces(nextPlaces);
         }
       }
-      // Drop unread markers for sessions that no longer exist (e.g. deleted).
-      const existingIds = new Set(data.sessions.map((s) => s.id));
-      setUnreadSessionIds((prev) => {
-        if (prev.size === 0) return prev;
-        const next = new Set([...prev].filter((id) => existingIds.has(id)));
-        return next.size === prev.size ? prev : next;
-      });
+      // A queued update may include a session that finished after this snapshot.
+      if (!refreshQueuedRef.current) {
+        const existingIds = new Set(data.sessions.map((s) => s.id));
+        setUnreadSessionIds((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Set([...prev].filter((id) => existingIds.has(id)));
+          return next.size === prev.size ? prev : next;
+        });
+      }
       setError(null);
       if (!showLoading) {
         setSessionRefreshDone(true);
@@ -352,14 +367,23 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
         sessionRefreshTimerRef.current = setTimeout(() => setSessionRefreshDone(false), 2000);
       }
     } catch (e) {
-      if ((e as Error)?.name === "AbortError") return;
+      if (sessionsAbortRef.current !== controller || (e as Error)?.name === "AbortError") return;
       setError(t("sessionSidebar.loadFailed", { detail: e instanceof Error ? e.message : String(e) }));
     } finally {
       clearTimeout(timeout);
-      initialLoadedRef.current = true;
-      if (showLoading) setLoading(false);
+      if (sessionsAbortRef.current === controller) {
+        sessionsAbortRef.current = null;
+        initialLoadedRef.current = true;
+        setLoading(false);
+        if (refreshQueuedRef.current) void loadSessions(false, true);
+      }
     }
   }, [t, commitPinnedSessionIds]);
+
+  useEffect(() => () => {
+    sessionsAbortRef.current?.abort();
+    sessionsAbortRef.current = null;
+  }, []);
 
   const initialLoadDone = useRef(false);
   useEffect(() => {
@@ -431,7 +455,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     if (pendingRefreshRef.current) return;
     pendingRefreshRef.current = setTimeout(() => {
       pendingRefreshRef.current = null;
-      void loadSessions(false);
+      void loadSessions(false, true);
     }, 300);
   }, [loadSessions]);
   useEffect(() => () => {
@@ -521,9 +545,9 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
   // back or the network returns, so the list is never left stale/empty.
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === "visible") void loadSessions(false);
+      if (document.visibilityState === "visible") void loadSessions(false, true);
     };
-    const onOnline = () => void loadSessions(false);
+    const onOnline = () => void loadSessions(false, true);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("online", onOnline);
     return () => {
@@ -573,7 +597,7 @@ export const SessionSidebar = memo(function SessionSidebar({ selectedSessionId, 
     // appears on disk), reload so it replaces the optimistic placeholder
     // without waiting for another refresh trigger.
     if (completedInBackground.length > 0 || newlyRunning.length > 0) {
-      loadSessions(false);
+      loadSessions(false, true);
     }
 
     previousRunningSessionIdsRef.current = runningSessionIds;

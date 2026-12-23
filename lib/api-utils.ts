@@ -99,11 +99,13 @@ export function strongEtag(identity: string): string {
  *  strong tag (`W/"…"`) still gets its 304. */
 export function ifNoneMatchSatisfied(header: string | null, etag: string): boolean {
   if (!header) return false;
+  if (header.trim() === "*") return true;
   const expected = etag.replace(/^W\//, "");
-  return header.split(",").some((candidate) => {
-    const value = candidate.trim();
-    return value === "*" || value.replace(/^W\//, "") === expected;
-  });
+  // Commas and asterisks inside an opaque tag are data, not list syntax.
+  for (const [, tag] of header.matchAll(/(?:^|,)\s*(?:W\/)?("[^"]*")\s*(?=,|$)/g)) {
+    if (tag === expected) return true;
+  }
+  return false;
 }
 
 /** Uniform JSON error body used by most API routes. A host link failure keeps
