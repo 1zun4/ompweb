@@ -102,7 +102,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       const unpacked = await target.sessionOps.unpackSession(transfer, destination, {
         host: sessionHostName(target),
         from: sameHost ? null : { host: sessionHostName(source), home, platform },
-      });
+      }, id);
       if (!unpacked.ok) throw new HostOpError(unpacked.status, unpacked.code, unpacked.error);
       sessionId = unpacked.value.sessionId;
     } catch (error) {

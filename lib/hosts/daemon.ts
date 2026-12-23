@@ -487,7 +487,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
           const packed = await sessionOps.packSession(id);
           if (!packed.ok || channels.reserveMove(link, id, packed.value.transfer, drops)) return packed;
           await sessionOps.discardSessionPack(packed.value.transfer);
-          return { ok: false, status: 409, code: "move_reservation_lost", error: "The link dropped while the session was packed; start the move again" };
+          return { ok: false, status: 409, code: "move_reservation_lost", error: "This session could not be held for the move; start the move again" };
         }, { refuseRunning: true });
       }
       case "finishSessionMove": {
@@ -506,20 +506,19 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         }
       }
       case "unpackSession": {
+        const { id, transfer } = args;
+        if (typeof id !== "string" || !isValidSessionId(id) || typeof transfer !== "string") throw new HostOpError(400, "invalid_request", "Invalid session transfer");
         const drops = channels.linkDrops(link);
-        let result: unknown;
+        if (!channels.reserveMove(link, id, transfer, drops)) throw new HostOpError(409, "session_busy", "This session could not be held for the move; start the move again");
+        let arrived: string | null = null;
         try {
-          result = await sessionOps.unpackSession(args.transfer as string, args.cwd as string, args.move as Parameters<typeof sessionOps.unpackSession>[2]);
+          const result = await sessionOps.unpackSession(transfer, args.cwd as string, args.move as Parameters<typeof sessionOps.unpackSession>[2], id);
+          if (result.ok) { arrived = result.value.sessionId; sessionsChanged(); }
+          return result;
         } finally {
-          if (typeof args.transfer === "string") channels.releaseMove(args.transfer);
+          channels.releaseMove(transfer);
+          if (arrived && isRecord(args.move) && args.move.from !== null) channels.reserveMove(link, arrived, transfer, drops);
         }
-        if (isRecord(result) && result.ok === true) {
-          if (typeof args.transfer === "string" && isRecord(args.move) && args.move.from !== null && isRecord(result.value) && typeof result.value.sessionId === "string") {
-            channels.reserveMove(link, result.value.sessionId, args.transfer, drops);
-          }
-          sessionsChanged();
-        }
-        return result;
       }
       case "discardSessionPack": {
         try {
@@ -574,6 +573,7 @@ export function runHostDaemon(options: DaemonOptions): HostDaemon {
         if (op === "renameSessionFile" && typeof args.id === "string" && channels.isMoving(args.id)) {
           throw new HostOpError(409, "session_busy", "This session is currently being moved");
         }
+        if ((op === "readSessionPack" || op === "writeSessionPack") && typeof args.transfer === "string") channels.refreshMove(args.transfer);
         const run = sessionOps[op] as (...params: unknown[]) => Promise<unknown>;
         const result = await run.apply(sessionOps, SESSION_OP_PARAMS[op].map(name => args[name]));
         if (op === "listSessions") return (result as SessionInfo[]).map(session => {

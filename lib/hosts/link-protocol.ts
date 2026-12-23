@@ -108,7 +108,7 @@ export const SESSION_OP_PARAMS: { readonly [K in keyof SessionOps]: readonly str
   packSession: ["id"],
   readSessionPack: ["transfer", "offset"],
   writeSessionPack: ["transfer", "offset", "data"],
-  unpackSession: ["transfer", "cwd", "move"],
+  unpackSession: ["transfer", "cwd", "move", "id"],
   finishSessionMove: ["id", "transfer", "to"],
   discardSessionPack: ["transfer"],
   listArchives: [],

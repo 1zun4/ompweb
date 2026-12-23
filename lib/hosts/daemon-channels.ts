@@ -621,13 +621,17 @@ export class ChannelTable {
   reserveMove(link: DaemonLink, sessionId: string, transfer: string, drops = this.linkDrops(link)): boolean {
     if (!link.isUp() || this.goneLinks.has(link.id) || this.linkDrops(link) !== drops) return false;
     const existing = this.moving.get(sessionId);
+    if (existing && existing.transfer !== transfer) return false;
     if (existing) clearTimeout(existing.timer);
+    this.moving.set(sessionId, { transfer, linkId: link.id, timer: this.expireMove(sessionId, transfer) });
+    return true;
+  }
+  private expireMove(sessionId: string, transfer: string): NodeJS.Timeout {
     const timer = setTimeout(() => {
       if (this.moving.get(sessionId)?.transfer === transfer) this.moving.delete(sessionId);
     }, 10 * 60_000);
     timer.unref?.();
-    this.moving.set(sessionId, { transfer, linkId: link.id, timer });
-    return true;
+    return timer;
   }
   releaseMove(transfer: string): void {
     for (const [sessionId, entry] of this.moving) {
@@ -635,6 +639,13 @@ export class ChannelTable {
         clearTimeout(entry.timer);
         this.moving.delete(sessionId);
       }
+    }
+  }
+  refreshMove(transfer: string): void {
+    for (const [sessionId, entry] of this.moving) {
+      if (entry.transfer !== transfer) continue;
+      clearTimeout(entry.timer);
+      entry.timer = this.expireMove(sessionId, transfer);
     }
   }
   isMoving(sessionId: string): boolean {

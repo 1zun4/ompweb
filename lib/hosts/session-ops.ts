@@ -140,7 +140,7 @@ export interface SessionOps {
   /** Appends a base64 chunk to an archive arriving from another host; `offset` must be its current size. */
   writeSessionPack(transfer: string, offset: number, data: string): Promise<OpResult<{ bytes: number }>>;
   /** Lands archive `transfer` in workspace `cwd` (`omp session unpack`) and tells the session where it came from. */
-  unpackSession(transfer: string, cwd: string, move: SessionMoveOrigin): Promise<OpResult<{ sessionId: string }>>;
+  unpackSession(transfer: string, cwd: string, move: SessionMoveOrigin, id: string): Promise<OpResult<{ sessionId: string }>>;
   /** After the session arrived on host `to`: marks this copy moved (resuming it forks) and archives it. */
   finishSessionMove(id: string, transfer: string, to: string): Promise<OpResult<null>>;
   discardSessionPack(transfer: string): Promise<OpResult<null>>;
